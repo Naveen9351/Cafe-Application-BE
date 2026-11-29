@@ -11,6 +11,7 @@ const Customer = require('../models/Customer');
 const Table = require('../models/Table');
 const Tenant = require('../models/Tenant');
 const { generateMeaningfulOrderNumber } = require('../utils/orderNumberGenerator');
+const { computeFinancialTelemetry } = require('../utils/financialTelemetryEngine');
 
 // Helper to calculate date boundaries
 const getDateRangeFilter = (range, startDate, endDate) => {
@@ -66,15 +67,22 @@ router.post(
         return res.status(400).json({ error: 'Invalid Tenant ID format' });
       }
 
-      // 0.5 Check Subscription Limits
+      // 0.5 Check Subscription Limits & Active Status
       const Tenant = require('../models/Tenant');
       const tenant = await Tenant.findById(tenantId);
 
       if (!tenant) return res.status(404).json({ error: 'Tenant not found' });
 
-      // Check Expiry
-      if (tenant.subscription.endDate && new Date() > new Date(tenant.subscription.endDate)) {
-        return res.status(403).json({ error: 'Subscription expired. Please contact admin.' });
+      // Check if subscription or services are paused/disabled
+      const isSubActive = tenant.subscription && tenant.subscription.isActive !== false;
+      const isExpired = tenant.subscription && tenant.subscription.endDate && new Date() > new Date(tenant.subscription.endDate);
+      const isTenantSuspended = tenant.status === 'inactive' || tenant.status === 'suspended';
+
+      if (!isSubActive || isExpired || isTenantSuspended) {
+        return res.status(403).json({
+          error: 'QR ordering service for this restaurant is temporarily paused. Please contact the staff at the counter.',
+          isServicePaused: true
+        });
       }
 
       // Monthly Reset Logic
@@ -997,41 +1005,65 @@ router.get('/analytics', auth, async (req, res) => {
     const { range, startDate, endDate } = req.query;
     const dateFilter = getDateRangeFilter(range || 'this_week', startDate, endDate);
 
-    const matchStage = {
-      tenantId: new mongoose.Types.ObjectId(tenantId),
-      status: { $nin: ['cancelled'] },
+    const tenantObjId = new mongoose.Types.ObjectId(tenantId);
+    const tenantDoc = await Tenant.findById(tenantObjId).lean();
+    const settings = tenantDoc?.settings || {};
+
+    const tenantMatch = {
+      tenantId: { $in: [tenantObjId, String(tenantId)] },
       ...(dateFilter.createdAt ? { createdAt: dateFilter.createdAt } : {})
     };
 
-    // Aggregation for Total Revenue of this Tenant in the selected range
-    const revenueAgg = await Order.aggregate([
-      { $match: matchStage },
-      { $group: { _id: null, total: { $sum: '$total' }, count: { $sum: 1 } } }
-    ]);
+    // Retrieve full order dataset from database for the period
+    const periodOrders = await Order.find(tenantMatch).lean();
+    const telemetry = computeFinancialTelemetry(periodOrders, settings);
 
-    // Trend grouping
+    // Trend grouping: daily gross sales from settled paid bills
+    const isPaidCond = {
+      $or: [
+        { $eq: [{ $toLower: { $ifNull: ['$paymentStatus', ''] } }, 'paid'] },
+        {
+          $and: [
+            { $eq: ['$status', 'completed'] },
+            { $not: { $in: [{ $toLower: { $ifNull: ['$paymentStatus', ''] } }, ['pending', 'unpaid', 'failed']] } }
+          ]
+        }
+      ]
+    };
+
     const trendAgg = await Order.aggregate([
-      { $match: matchStage },
+      { 
+        $match: {
+          ...tenantMatch,
+          ...isPaidCond
+        }
+      },
       {
         $group: {
           _id: { $dateToString: { format: "%Y-%m-%d", date: "$createdAt" } },
-          dailyTotal: { $sum: "$total" },
+          dailyTotal: {
+            $sum: {
+              $ifNull: ['$settledAmount', { $ifNull: ['$finalAmount', { $ifNull: ['$total', 0] }] }]
+            }
+          },
           count: { $sum: 1 }
         }
       },
       { $sort: { _id: 1 } }
     ]);
 
-    const grossSales = revenueAgg[0]?.total || 0;
-    const totalOrders = revenueAgg[0]?.count || 0;
-    const avgTicket = totalOrders > 0 ? Math.round(grossSales / totalOrders) : 0;
-    const netProfit = Math.round(grossSales * 0.42);
-
     res.json({
-      grossSales,
-      totalOrders,
-      avgTicket,
-      netProfit,
+      grossSales: telemetry.grossSales,
+      netSales: telemetry.netSales,
+      taxAmount: telemetry.taxAmount,
+      totalOrders: telemetry.totalRegisteredCount,
+      totalRegisteredCount: telemetry.totalRegisteredCount,
+      completedOrdersCount: telemetry.completedCount,
+      activeOrdersCount: telemetry.activeCount,
+      cancelledOrdersCount: telemetry.cancelledCount,
+      avgTicket: telemetry.avgTicket,
+      netProfit: telemetry.estMargin,
+      tenders: telemetry.tenders,
       dailyStats: trendAgg
     });
 

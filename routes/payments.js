@@ -287,6 +287,18 @@ router.post('/create-order', async (req, res) => {
       return res.status(404).json({ error: 'Tenant café not found' });
     }
 
+    // Check if subscription or services are paused/disabled
+    const isSubActive = tenant.subscription && tenant.subscription.isActive !== false;
+    const isExpired = tenant.subscription && tenant.subscription.endDate && new Date() > new Date(tenant.subscription.endDate);
+    const isTenantSuspended = tenant.status === 'inactive' || tenant.status === 'suspended';
+
+    if (!isSubActive || isExpired || isTenantSuspended) {
+      return res.status(403).json({
+        error: 'QR ordering service for this restaurant is temporarily paused. Please contact the staff at the counter.',
+        isServicePaused: true
+      });
+    }
+
     // 1. Calculate and strictly verify prices server-side (Never trust client prices!)
     const cleanItemId = (raw) => {
       if (!raw) return '';

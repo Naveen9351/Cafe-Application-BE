@@ -29,6 +29,8 @@ const userSchema = new mongoose.Schema({
   permissions: { type: mongoose.Schema.Types.Mixed }, // Can be Array of strings or Map/Object of boolean flags
   profileImage: { type: String }, // Admin profile picture
   lastLogin: { type: Date },
+  resetPasswordToken: { type: String },
+  resetPasswordExpires: { type: Date },
   createdAt: { type: Date, default: Date.now }
 });
 

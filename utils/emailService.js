@@ -541,22 +541,32 @@ async function sendRejectionEmail({ to, cafeName, ownerName, reason }) {
 }
 
 /**
- * 6. Admin Password Reset Email
+ * 6. Admin Password Reset Email (Direct Credentials)
  */
-async function sendPasswordResetEmail({ to, cafeName, userName, tempPassword, loginUrl }) {
-  const title = `Password Reset — DINEVIQ Account`;
-  const preheader = `Your account credentials for ${cafeName || 'your cafe'} have been reset`;
+async function sendPasswordResetEmail({ to, cafeName, userName, tempPassword, loginUrl, isDirectPassword = false }) {
+  const title = isDirectPassword
+    ? `Your Login Credentials — ${cafeName || 'DINEVIQ Account'}`
+    : `Password Reset — DINEVIQ Account`;
+  const preheader = isDirectPassword
+    ? `Your account credentials for ${cafeName || 'your cafe'} have been updated`
+    : `Your account credentials for ${cafeName || 'your cafe'} have been reset`;
   const effectiveLoginUrl = loginUrl || `${BRAND.website}/login`;
+
+  const headerText = isDirectPassword ? '🔑 Your Credentials Have Been Updated' : '🔐 Your Password Has Been Reset';
+  const introText = isDirectPassword
+    ? `Your login credentials for your <strong>DINEVIQ</strong> management console (<strong>${cafeName || 'Cafe Portal'}</strong>) have been updated by the platform administrator.`
+    : `Your password for your <strong>DINEVIQ</strong> management console (<strong>${cafeName || 'Cafe Portal'}</strong>) has been reset by the platform administrator.`;
+  const labelText = isDirectPassword ? 'Access Password' : 'Login Password';
 
   const contentHtml = `
     <h2 class="heading" style="margin: 0 0 14px 0; color: #065f46; font-size: 22px; font-weight: 800; letter-spacing: -0.01em;">
-      🔐 Your Password Has Been Reset
+      ${headerText}
     </h2>
 
     <p style="margin: 0 0 12px 0; color: #334155; font-size: 15px;">Dear ${userName || 'Cafe Owner'},</p>
 
     <p style="margin: 0 0 18px 0; color: #334155; font-size: 15px; line-height: 1.6;">
-      Your password for your <strong>DINEVIQ</strong> management console (<strong>${cafeName || 'Cafe Portal'}</strong>) has been reset by the platform administrator.
+      ${introText}
     </p>
 
     <div style="background: #f8fafc; border: 1.5px dashed #cbd5e1; border-radius: 14px; padding: 20px; margin: 20px 0; text-align: center;">
@@ -567,7 +577,7 @@ async function sendPasswordResetEmail({ to, cafeName, userName, tempPassword, lo
         <strong>Email:</strong> ${to}
       </p>
       <div style="background: #ffffff; border: 1px solid #e2e8f0; display: inline-block; padding: 10px 22px; border-radius: 10px; margin: 4px 0;">
-        <span style="font-size: 11px; color: #64748b; display: block; margin-bottom: 2px;">Temporary Password</span>
+        <span style="font-size: 11px; color: #64748b; display: block; margin-bottom: 2px;">${labelText}</span>
         <code style="font-size: 20px; font-weight: 800; color: #047857; letter-spacing: 2px;">${tempPassword}</code>
       </div>
     </div>
@@ -583,7 +593,7 @@ async function sendPasswordResetEmail({ to, cafeName, userName, tempPassword, lo
     </p>
 
     <p style="font-size: 12px; color: #94a3b8; background: #fef3c7; border: 1px solid #fde68a; border-radius: 8px; padding: 10px 14px; margin: 16px 0 0 0; line-height: 1.5;">
-      ⚠️ <strong>Security Tip:</strong> For security, please log in with this temporary password and update it immediately in your <strong>Profile / Settings</strong> section.
+      💡 <strong>Security Tip:</strong> You can log in using these credentials anytime and change your password in your <strong>Profile / Settings</strong> section.
     </p>
   `;
 
@@ -596,9 +606,68 @@ async function sendPasswordResetEmail({ to, cafeName, userName, tempPassword, lo
 
   return sendMail({
     to,
-    subject: `Password Reset for your DINEVIQ Account (${cafeName || 'Cafe'})`,
+    subject: isDirectPassword
+      ? `Your Updated Login Credentials for DINEVIQ (${cafeName || 'Cafe'})`
+      : `Password Reset for your DINEVIQ Account (${cafeName || 'Cafe'})`,
     html,
-    text: `Your password for DINEVIQ (${cafeName}) has been reset. Email: ${to} | Temporary Password: ${tempPassword} | Log in at: ${effectiveLoginUrl}`
+    text: `Your credentials for DINEVIQ (${cafeName}) have been updated. Email: ${to} | Password: ${tempPassword} | Log in at: ${effectiveLoginUrl}`
+  });
+}
+
+/**
+ * 7. Secure Password Reset Link Email (No raw password in email)
+ */
+async function sendPasswordResetLinkEmail({ to, cafeName, userName, resetUrl, expiresInHours = 1 }) {
+  const title = `Reset Your Password — DINEVIQ`;
+  const preheader = `Password reset request for ${cafeName || 'your DINEVIQ account'}`;
+
+  const contentHtml = `
+    <h2 class="heading" style="margin: 0 0 14px 0; color: #065f46; font-size: 22px; font-weight: 800; letter-spacing: -0.01em;">
+      🔐 Reset Your Password
+    </h2>
+
+    <p style="margin: 0 0 12px 0; color: #334155; font-size: 15px;">Dear ${userName || 'Cafe Owner'},</p>
+
+    <p style="margin: 0 0 18px 0; color: #334155; font-size: 15px; line-height: 1.6;">
+      We received a request to set or reset the password for your <strong>DINEVIQ</strong> management account <strong>(${cafeName || 'Cafe Portal'})</strong>.
+    </p>
+
+    <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 14px; padding: 20px; margin: 20px 0; text-align: center;">
+      <p style="margin: 0 0 16px 0; font-size: 14px; color: #475569;">
+        Click the button below to choose a secure new password:
+      </p>
+
+      <a href="${resetUrl}" style="display: inline-block; background: #047857; color: #ffffff !important; text-decoration: none; padding: 14px 34px; border-radius: 9999px; font-weight: 700; font-size: 15px; box-shadow: 0 4px 14px rgba(4, 120, 87, 0.35);">
+        Reset Your Password &rarr;
+      </a>
+
+      <p style="margin: 16px 0 0 0; font-size: 12px; color: #64748b;">
+        This link will expire in <strong>${expiresInHours} hour${expiresInHours > 1 ? 's' : ''}</strong>.
+      </p>
+    </div>
+
+    <p style="font-size: 12px; color: #64748b; line-height: 1.6; margin: 18px 0 6px;">
+      If the button above doesn't work, copy and paste this secure link directly into your browser:<br>
+      <a href="${resetUrl}" style="color: #059669; word-break: break-all;">${resetUrl}</a>
+    </p>
+
+    <p style="font-size: 12px; color: #94a3b8; background: #fef3c7; border: 1px solid #fde68a; border-radius: 8px; padding: 10px 14px; margin: 16px 0 0 0; line-height: 1.5;">
+      🛡️ <strong>Security Notice:</strong> If you did not request a password reset, you can safely ignore this email. Your current password will remain unchanged.
+    </p>
+  `;
+
+  const html = wrapCard({
+    title,
+    subtitle: 'SECURITY & ACCESS',
+    preheader,
+    contentHtml
+  });
+
+  return sendMail({
+    to,
+    subject: `Reset Your DINEVIQ Account Password (${cafeName || 'Cafe'})`,
+    html,
+    text: `Reset your password for DINEVIQ (${cafeName}): ${resetUrl}. This link expires in ${expiresInHours} hour(s). If you did not request this, please ignore this email.`
   });
 }
 
@@ -608,5 +677,6 @@ module.exports = {
   sendApplicationSubmittedEmail,
   sendApprovalEmail,
   sendRejectionEmail,
-  sendPasswordResetEmail
+  sendPasswordResetEmail,
+  sendPasswordResetLinkEmail
 };

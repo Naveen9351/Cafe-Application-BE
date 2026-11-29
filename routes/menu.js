@@ -1,5 +1,6 @@
 const express = require('express');
 const router = express.Router();
+const mongoose = require('mongoose');
 const { body, validationResult } = require('express-validator');
 const multer = require('multer');
 const fs = require('fs');
@@ -107,6 +108,23 @@ router.get('/', async (req, res) => {
     // Open Menu (cigarettes, off-menu counter items) is strictly hidden from customer QR code menu!
     // Night Menu is visible to customers based on shift/timing!
     if (includePosOnly !== 'true') {
+      // Validate Tenant Subscription for Customer QR Menu
+      if (tenantId && mongoose.Types.ObjectId.isValid(tenantId)) {
+        const tenant = await Tenant.findById(tenantId).select('subscription status').lean();
+        if (tenant) {
+          const isSubActive = tenant.subscription && tenant.subscription.isActive !== false;
+          const isExpired = tenant.subscription && tenant.subscription.endDate && new Date() > new Date(tenant.subscription.endDate);
+          const isTenantSuspended = tenant.status === 'inactive' || tenant.status === 'suspended';
+
+          if (!isSubActive || isExpired || isTenantSuspended) {
+            return res.status(403).json({
+              error: 'QR ordering service for this restaurant is temporarily paused. Please contact the staff at the counter.',
+              isServicePaused: true
+            });
+          }
+        }
+      }
+
       query.$and = query.$and || [];
       query.$and.push({
         isOpenMenu: { $ne: true },

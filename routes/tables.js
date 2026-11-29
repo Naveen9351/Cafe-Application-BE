@@ -252,6 +252,23 @@ router.post('/service-request', async (req, res) => {
       return res.status(400).json({ error: 'Table number is required' });
     }
 
+    if (tenantId && mongoose.Types.ObjectId.isValid(tenantId)) {
+      const Tenant = require('../models/Tenant');
+      const tenant = await Tenant.findById(tenantId).select('subscription status').lean();
+      if (tenant) {
+        const isSubActive = tenant.subscription && tenant.subscription.isActive !== false;
+        const isExpired = tenant.subscription && tenant.subscription.endDate && new Date() > new Date(tenant.subscription.endDate);
+        const isTenantSuspended = tenant.status === 'inactive' || tenant.status === 'suspended';
+
+        if (!isSubActive || isExpired || isTenantSuspended) {
+          return res.status(403).json({
+            error: 'QR service for this restaurant is temporarily paused. Please contact the staff at the counter.',
+            isServicePaused: true
+          });
+        }
+      }
+    }
+
     const cleanTable = String(tableNumber).trim().replace(/^Table\s*#?/i, '');
     const targetTenant = tenantId || 'default';
 

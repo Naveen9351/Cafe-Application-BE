@@ -216,14 +216,11 @@ io.on('connection', (socket) => {
   });
 });
 
-const cleanupTask = require('./utils/cleanup');
 const { autoRestoreSavedSessions } = require('./utils/whatsappService');
 
 const PORT = process.env.PORT || 5000;
 server.listen(PORT, () => {
   console.log(`🚀 High-Performance Server running on port ${PORT}`);
 
-  setTimeout(cleanupTask, 5000);
-  setInterval(cleanupTask, 24 * 60 * 60 * 1000);
   setTimeout(autoRestoreSavedSessions, 6000);
 });

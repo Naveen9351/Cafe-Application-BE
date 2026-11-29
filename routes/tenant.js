@@ -1455,7 +1455,8 @@ router.put('/:id/account', [auth, checkRole(['super_admin'])], async (req, res) 
                     cafeName: tenant.name,
                     userName: user.name,
                     tempPassword: plainPasswordForEmail,
-                    loginUrl: `${process.env.FRONTEND_URL || 'https://www.dineviq.com'}/login`
+                    loginUrl: `${process.env.FRONTEND_URL || 'https://www.dineviq.com'}/login`,
+                    isDirectPassword: true
                 });
             } catch (mailErr) {
                 console.warn('Could not dispatch credential update email:', mailErr.message);
@@ -1478,7 +1479,7 @@ router.put('/:id/account', [auth, checkRole(['super_admin'])], async (req, res) 
     }
 });
 
-// Send Password Reset Email to Cafe User's Gmail (Super Admin)
+// Send Password Reset / Credentials Email to Cafe User's Gmail (Super Admin)
 router.post('/:id/send-reset-password', [auth, checkRole(['super_admin'])], async (req, res) => {
     try {
         const tenant = await Tenant.findById(req.params.id);
@@ -1494,42 +1495,73 @@ router.post('/:id/send-reset-password', [auth, checkRole(['super_admin'])], asyn
             user = await User.findOne({ tenantId: tenant._id, role: 'admin' });
         }
 
-        const tempPassword = 'Dine#' + crypto.randomBytes(3).toString('hex').toUpperCase();
-        const salt = await bcrypt.genSalt(10);
-        const hashedPassword = await bcrypt.hash(tempPassword, salt);
+        // Support dynamically updated email, adminName, or cafeName from form
+        const targetEmail = req.body.email ? req.body.email.toLowerCase().trim() : (user?.email || tenant.email);
+        const targetUserName = req.body.adminName ? req.body.adminName.trim() : (user?.name || tenant.name);
+        const targetCafeName = req.body.cafeName ? req.body.cafeName.trim() : tenant.name;
+
+        const isCustom = Boolean(req.body.password && String(req.body.password).trim());
+        const targetPassword = isCustom ? String(req.body.password).trim() : '';
+
+        // Generate secure reset password token (24-hour validity for admin dispatch)
+        const resetToken = crypto.randomBytes(32).toString('hex');
+        const tokenExpires = new Date(Date.now() + 24 * 3600000);
 
         if (!user) {
             // Create admin user for tenant if not present
+            const placeholderPass = isCustom ? targetPassword : crypto.randomBytes(16).toString('hex');
+            const salt = await bcrypt.genSalt(10);
+            const hashedPassword = await bcrypt.hash(placeholderPass, salt);
+
             user = new User({
                 tenantId: tenant._id,
-                name: tenant.name,
-                email: tenant.email,
+                name: targetUserName,
+                email: targetEmail,
                 phone: tenant.phone || '',
                 password: hashedPassword,
                 role: 'admin',
-                status: 'active'
+                status: 'active',
+                resetPasswordToken: resetToken,
+                resetPasswordExpires: tokenExpires
             });
             await user.save();
             tenant.ownerId = user._id;
-            await tenant.save();
         } else {
-            user.password = hashedPassword;
+            user.email = targetEmail;
+            user.name = targetUserName;
+            user.resetPasswordToken = resetToken;
+            user.resetPasswordExpires = tokenExpires;
+            if (isCustom) {
+                const salt = await bcrypt.genSalt(10);
+                user.password = await bcrypt.hash(targetPassword, salt);
+            }
             await user.save();
         }
 
-        const mailResult = await emailService.sendPasswordResetEmail({
-            to: user.email,
-            cafeName: tenant.name,
-            userName: user.name,
-            tempPassword,
-            loginUrl: `${process.env.FRONTEND_URL || 'https://www.dineviq.com'}/login`
+        if (targetCafeName) {
+            tenant.name = targetCafeName;
+        }
+        tenant.email = targetEmail;
+        await tenant.save();
+
+        const frontendBase = process.env.FRONTEND_URL || 'http://localhost:3000';
+        const resetUrl = `${frontendBase}/reset-password?token=${resetToken}&email=${encodeURIComponent(targetEmail)}`;
+
+        const mailResult = await emailService.sendPasswordResetLinkEmail({
+            to: targetEmail,
+            cafeName: targetCafeName,
+            userName: targetUserName,
+            resetUrl,
+            expiresInHours: 24
         });
 
         res.json({
             success: true,
-            message: `Password reset email sent to ${user.email}`,
-            tempPassword,
-            email: user.email,
+            message: `Password reset link email dispatched to ${targetEmail}`,
+            email: targetEmail,
+            userName: targetUserName,
+            cafeName: targetCafeName,
+            resetUrl,
             mailSent: mailResult ? mailResult.success : true
         });
     } catch (err) {
