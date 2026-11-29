@@ -38,13 +38,28 @@ const tenantSchema = new mongoose.Schema({
       advancedAnalytics: { type: Boolean, default: true }
     }
   },
+  subscriptionQueue: [
+    {
+      plan: { type: String },
+      planDisplayName: { type: String },
+      price: { type: Number },
+      startDate: { type: Date },
+      endDate: { type: Date },
+      durationDays: { type: Number },
+      customAddons: [{ type: String }],
+      modules: [{ type: String }],
+      operatingMode: { type: String },
+      notes: { type: String },
+      queuedAt: { type: Date, default: Date.now }
+    }
+  ],
   subscriptionHistory: [
     {
       plan: { type: String },
       price: { type: Number },
       startDate: { type: Date },
       endDate: { type: Date },
-      status: { type: String, default: 'active' },
+      status: { type: String, default: 'active' }, // 'active', 'queued', 'expired', 'deactivated', 'superseded'
       actionDate: { type: Date, default: Date.now },
       notes: { type: String }
     }

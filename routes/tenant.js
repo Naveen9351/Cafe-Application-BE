@@ -18,6 +18,11 @@ const {
     getEffectiveTenantModules,
     calculateCustomPlanPrice
 } = require('../config/subscriptionPlans');
+const {
+    checkAndActivateQueuedSubscription,
+    getNormalizedSubscriptionHistory,
+    applySubscription
+} = require('../utils/subscriptionManager');
 
 // Get all tenants (Super Admin only) - enriched with admin user info
 router.get('/', [auth, checkRole(['super_admin'])], async (req, res) => {
@@ -171,13 +176,16 @@ router.post('/onboard', [auth, checkRole(['super_admin'])], async (req, res) => 
 // Get Public Tenant Info (For Branding: Name, Logo, Address)
 router.get('/public/:id', async (req, res) => {
     try {
-        const tenant = await Tenant.findById(req.params.id).select('name logo address phone email gstNumber operatingMode settings subscription subscriptionHistory razorpay.accountId razorpay.accountStatus').lean();
+        const tenant = await Tenant.findById(req.params.id);
         if (!tenant) return res.status(404).json({ error: 'Tenant not found' });
         
-        if (tenant.subscription) {
-            tenant.subscription.effectiveModules = getEffectiveTenantModules(tenant.subscription);
+        await checkAndActivateQueuedSubscription(tenant);
+
+        const tenantData = tenant.toObject();
+        if (tenantData.subscription) {
+            tenantData.subscription.effectiveModules = getEffectiveTenantModules(tenantData.subscription);
         }
-        res.json(tenant);
+        res.json(tenantData);
     } catch (err) {
         console.error("Fetch public tenant error:", err);
         res.status(500).json({ error: 'Server error' });
@@ -373,52 +381,24 @@ router.post('/upgrade-plan', auth, async (req, res) => {
             chosenPlanName = `Custom Plan (₹${planBasePrice})`;
         }
 
-        const actualPrice = amount ? Number(amount) : (req.body.price ? Number(req.body.price) : planBasePrice);
-        const startDate = new Date();
-        const endDate = new Date(Date.now() + planDurationDays * 24 * 60 * 60 * 1000);
-
-        const subObj = {
+        const result = await applySubscription({
+            tenant,
             plan: effectivePlanId,
-            price: actualPrice,
-            startDate,
-            endDate,
-            isActive: true,
-            orderLimit: 999999,
-            orderCount: tenant.subscription?.orderCount || 0,
+            customPrice: actualPrice,
             customAddons: normalizedAddons,
-            features: {
-                emailSupport: true,
-                prioritySupport: true,
-                customBranding: true,
-                orderTimer: true,
-                advancedAnalytics: true
-            }
-        };
-        subObj.modules = getEffectiveTenantModules(subObj);
-        tenant.subscription = subObj;
-
-        if (!tenant.subscriptionHistory) tenant.subscriptionHistory = [];
-        tenant.subscriptionHistory.push({
-            plan: chosenPlanName,
-            price: actualPrice,
-            startDate,
-            endDate,
-            status: 'active',
-            actionDate: new Date(),
+            activationMode: req.body.activationMode || 'queue',
             notes: `Paid & Activated via ${paymentMethod} | Ref: ${paymentId}${transactionRef ? ` | Bank Ref: ${transactionRef}` : ''} | ₹${actualPrice}`
         });
 
-        await tenant.save();
-        invalidateSubscriptionCache(tenant._id);
         res.json({ 
             success: true, 
-            message: `Payment of ₹${actualPrice} verified! Successfully activated ${chosenPlanName}!`, 
+            message: result.message || `Payment of ₹${actualPrice} verified! Successfully applied ${chosenPlanName}!`, 
             paymentId,
             tenant: {
                 ...tenant.toObject(),
                 subscription: {
                     ...tenant.subscription.toObject(),
-                    effectiveModules: subObj.modules
+                    effectiveModules: getEffectiveTenantModules(tenant.subscription)
                 }
             }
         });
@@ -431,121 +411,88 @@ router.post('/upgrade-plan', auth, async (req, res) => {
 // Update / Activate Tenant Subscription Plan (Super Admin)
 router.put('/:id/subscription', [auth, checkRole(['super_admin'])], async (req, res) => {
     try {
-        const { plan, customPrice, customEndDate, customAddons, operatingMode } = req.body; 
+        const { plan, customPrice, customEndDate, customAddons, operatingMode, activationMode } = req.body; 
 
         const tenant = await Tenant.findById(req.params.id);
         if (!tenant) return res.status(404).json({ error: 'Tenant not found' });
 
-        const targetPlan = (plan || 'starter').toLowerCase();
-        let planDurationDays = 30;
-        let planDefaultPrice = 499;
-        let planDisplayName = 'Starter Plan (₹499)';
-
-        if (PLAN_TIERS[targetPlan]) {
-            planDurationDays = PLAN_TIERS[targetPlan].durationDays || 30;
-            planDefaultPrice = PLAN_TIERS[targetPlan].price !== undefined ? PLAN_TIERS[targetPlan].price : 499;
-            planDisplayName = PLAN_TIERS[targetPlan].name;
-        } else if (targetPlan === '1_month') {
-            planDurationDays = 30;
-            planDefaultPrice = 999;
-            planDisplayName = '1 Month Starter';
-        } else if (targetPlan === '6_months') {
-            planDurationDays = 180;
-            planDefaultPrice = 4999;
-            planDisplayName = '6 Months Saver';
-        } else if (targetPlan === '1_year') {
-            planDurationDays = 365;
-            planDefaultPrice = 10999;
-            planDisplayName = '1 Year Ultimate Pro';
-        }
-
-        const normalizedAddons = Array.isArray(customAddons) ? customAddons : (tenant.subscription?.customAddons || []);
-        let calculatedPrice = planDefaultPrice;
-        if (targetPlan === 'custom') {
-            calculatedPrice = calculateCustomPlanPrice(normalizedAddons);
-            planDisplayName = `Custom Plan (₹${calculatedPrice})`;
-        }
-
-        const price = customPrice !== undefined && customPrice !== null && customPrice !== '' ? Number(customPrice) : calculatedPrice;
-
-        const startDate = new Date();
-        let endDate;
-        if (customEndDate) {
-            endDate = new Date(customEndDate);
-        } else {
-            endDate = new Date();
-            endDate.setDate(endDate.getDate() + planDurationDays);
-        }
-
-        const subObj = {
-            plan: targetPlan,
-            price: price,
-            startDate: startDate,
-            endDate: endDate,
-            isActive: true,
-            orderLimit: 999999,
-            orderCount: tenant.subscription?.orderCount || 0,
-            customAddons: normalizedAddons,
-            features: {
-                emailSupport: true,
-                prioritySupport: true,
-                customBranding: true,
-                orderTimer: true,
-                advancedAnalytics: true
-            }
-        };
-        subObj.modules = getEffectiveTenantModules(subObj);
-        tenant.subscription = subObj;
-
-        if (operatingMode) {
-            const targetMode = operatingMode === 'counter_billing' ? 'counter_billing' : 'dine_in';
-            tenant.operatingMode = targetMode;
-            if (!tenant.settings) tenant.settings = {};
-            tenant.settings.operatingMode = targetMode;
-            tenant.markModified('settings');
-            await Tenant.findByIdAndUpdate(req.params.id, {
-                $set: {
-                    operatingMode: targetMode,
-                    'settings.operatingMode': targetMode
-                }
-            });
-        }
-
-        if (!tenant.subscriptionHistory) tenant.subscriptionHistory = [];
-        tenant.subscriptionHistory.push({
-            plan: planDisplayName,
-            price: price,
-            startDate: startDate,
-            endDate: endDate,
-            status: 'active',
-            actionDate: new Date(),
-            notes: `Activated by Super Admin${operatingMode ? ` (${tenant.operatingMode})` : ''}`
+        const result = await applySubscription({
+            tenant,
+            plan,
+            customPrice,
+            customEndDate,
+            customAddons,
+            operatingMode,
+            activationMode: activationMode || 'queue',
+            notes: `Managed by Super Admin`
         });
 
-        await tenant.save();
-        invalidateSubscriptionCache(tenant._id);
         const enrichedTenant = tenant.toObject();
-        enrichedTenant.subscription.effectiveModules = subObj.modules;
-        res.json(enrichedTenant);
+        enrichedTenant.subscription.effectiveModules = getEffectiveTenantModules(enrichedTenant.subscription);
+        res.json({
+            ...enrichedTenant,
+            subscriptionMode: result.mode,
+            subscriptionMessage: result.message
+        });
     } catch (err) {
         console.error("Subscription update error:", err);
-        res.status(500).json({ error: "Subscription update failed" });
+        res.status(500).json({ error: "Subscription update failed: " + err.message });
     }
 });
 
 // Deactivate Tenant Subscription with Auto Pro-Rata Refund Calculation (Super Admin)
 router.put('/:id/deactivate-subscription', [auth, checkRole(['super_admin'])], async (req, res) => {
     try {
+        const { deactivationDate, mode } = req.body;
         const tenant = await Tenant.findById(req.params.id);
         if (!tenant) return res.status(404).json({ error: 'Tenant not found' });
 
         const sub = tenant.subscription || {};
         const now = new Date();
         const start = sub.startDate ? new Date(sub.startDate) : now;
-        const end = sub.endDate ? new Date(sub.endDate) : now;
         const price = Number(sub.price) || 0;
 
+        // If scheduled deactivation date is selected (e.g. half payment set to 15th)
+        if (mode === 'scheduled' && deactivationDate) {
+            const dateParts = String(deactivationDate).split('-');
+            let scheduledEnd;
+            if (dateParts.length === 3) {
+                scheduledEnd = new Date(Number(dateParts[0]), Number(dateParts[1]) - 1, Number(dateParts[2]), 23, 59, 59, 999);
+            } else {
+                scheduledEnd = new Date(deactivationDate);
+            }
+
+            tenant.subscription.endDate = scheduledEnd;
+            tenant.subscription.isActive = scheduledEnd.getTime() > Date.now();
+            tenant.subscription.deactivatedAt = undefined;
+            tenant.subscription.refundDue = 0;
+
+            if (!tenant.subscriptionHistory) tenant.subscriptionHistory = [];
+            tenant.subscriptionHistory.push({
+                plan: sub.plan,
+                price: price,
+                startDate: sub.startDate,
+                endDate: scheduledEnd,
+                status: 'active',
+                actionDate: now,
+                notes: `Deactivation date set to ${scheduledEnd.toLocaleDateString('en-IN')} by Super Admin (In-between life / Half payment)`
+            });
+
+            tenant.markModified('subscription');
+            tenant.markModified('subscriptionHistory');
+            await tenant.save();
+            invalidateSubscriptionCache(tenant._id);
+
+            return res.json({
+                success: true,
+                mode: 'scheduled',
+                message: `Deactivation date scheduled for ${scheduledEnd.toLocaleDateString('en-IN')}. Plan is ACTIVE and will auto-deactivate on that date.`,
+                tenant
+            });
+        }
+
         // Total planned duration in days
+        const end = sub.endDate ? new Date(sub.endDate) : now;
         const totalDurationMs = Math.max(0, end.getTime() - start.getTime());
         const totalDays = Math.max(1, Math.ceil(totalDurationMs / (1000 * 60 * 60 * 24)));
 
@@ -576,13 +523,15 @@ router.put('/:id/deactivate-subscription', [auth, checkRole(['super_admin'])], a
             remainingDays,
             refundAmount,
             dailyRate: Math.round(dailyRate * 100) / 100,
-            notes: `Deactivated in-between. ${remainingDays} days pending. Refund Due: ₹${refundAmount}`
+            notes: `Deactivated in-between immediately. ${remainingDays} days pending. Refund Due: ₹${refundAmount}`
         });
 
         await tenant.save();
         invalidateSubscriptionCache(tenant._id);
         res.json({
             success: true,
+            mode: 'immediate',
+            message: `Plan deactivated immediately! ${remainingDays} days pending — Refund Due: ₹${refundAmount}`,
             tenant,
             refundCalculation: {
                 totalDays,
@@ -595,18 +544,23 @@ router.put('/:id/deactivate-subscription', [auth, checkRole(['super_admin'])], a
         });
     } catch (err) {
         console.error("Deactivation error:", err);
-        res.status(500).json({ error: "Deactivation failed" });
+        res.status(500).json({ error: "Deactivation failed: " + err.message });
     }
 });
 
 // Get Subscription History (Super Admin or Cafe Admin)
 router.get('/:id/subscription-history', auth, async (req, res) => {
     try {
-        const tenant = await Tenant.findById(req.params.id).select('name subscription subscriptionHistory');
+        const tenant = await Tenant.findById(req.params.id);
         if (!tenant) return res.status(404).json({ error: 'Tenant not found' });
+
+        await checkAndActivateQueuedSubscription(tenant);
+        const normalizedHistory = getNormalizedSubscriptionHistory(tenant);
+
         res.json({
             currentSubscription: tenant.subscription,
-            history: tenant.subscriptionHistory || []
+            queuedSubscriptions: tenant.subscriptionQueue || [],
+            history: normalizedHistory
         });
     } catch (err) {
         console.error("Fetch history error:", err);
@@ -1347,58 +1301,14 @@ router.put('/:id/account', [auth, checkRole(['super_admin'])], async (req, res) 
 
         // Update Subscription Plan if specified
         if (plan) {
-            const targetPlan = String(plan).toLowerCase();
-            let planDurationDays = 30;
-            let planDefaultPrice = 499;
-            let planDisplayName = 'Starter Plan (₹499)';
-
-            if (PLAN_TIERS[targetPlan]) {
-                planDurationDays = PLAN_TIERS[targetPlan].durationDays || 30;
-                planDefaultPrice = PLAN_TIERS[targetPlan].price !== undefined ? PLAN_TIERS[targetPlan].price : 499;
-                planDisplayName = PLAN_TIERS[targetPlan].name;
-            }
-
-            const normalizedAddons = Array.isArray(customAddons) ? customAddons : (tenant.subscription?.customAddons || []);
-            let calculatedPrice = planDefaultPrice;
-            if (targetPlan === 'custom') {
-                calculatedPrice = calculateCustomPlanPrice(normalizedAddons);
-                planDisplayName = `Custom Plan (₹${calculatedPrice})`;
-            }
-
-            const price = customPrice !== undefined && customPrice !== null && customPrice !== '' ? Number(customPrice) : calculatedPrice;
-            const startDate = new Date();
-            const endDate = new Date();
-            endDate.setDate(endDate.getDate() + planDurationDays);
-
-            const subObj = {
-                plan: targetPlan,
-                price: price,
-                startDate: startDate,
-                endDate: endDate,
-                isActive: true,
-                orderLimit: 999999,
-                orderCount: tenant.subscription?.orderCount || 0,
-                customAddons: normalizedAddons,
-                features: {
-                    emailSupport: true,
-                    prioritySupport: true,
-                    customBranding: true,
-                    orderTimer: true,
-                    advancedAnalytics: true
-                }
-            };
-            subObj.modules = getEffectiveTenantModules(subObj);
-            tenant.subscription = subObj;
-
-            if (!tenant.subscriptionHistory) tenant.subscriptionHistory = [];
-            tenant.subscriptionHistory.push({
-                plan: planDisplayName,
-                price: price,
-                startDate: startDate,
-                endDate: endDate,
-                status: 'active',
-                actionDate: new Date(),
-                notes: `Plan updated by Super Admin to ${planDisplayName}`
+            await applySubscription({
+                tenant,
+                plan,
+                customPrice,
+                customEndDate: req.body.customEndDate,
+                customAddons,
+                activationMode: req.body.activationMode || 'queue',
+                notes: `Plan configured via Cafe Account by Super Admin`
             });
         }
 

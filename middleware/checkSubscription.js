@@ -51,12 +51,30 @@ const checkSubscriptionMiddleware = async (req, res, next) => {
         }
     }
 
-    if (!tenantData.subscription || !tenantData.subscription.isActive) {
-        return res.status(403).json({ error: 'Subscription is inactive. Please contact support.' });
-    }
+    const isSubInactive = !tenantData.subscription || !tenantData.subscription.isActive;
+    const isSubExpired = tenantData.subscription?.endDate && (new Date() > new Date(tenantData.subscription.endDate));
 
-    if (tenantData.subscription.endDate && new Date() > new Date(tenantData.subscription.endDate)) {
-        return res.status(403).json({ error: 'Subscription expired. Please renew.' });
+    if (isSubInactive || isSubExpired) {
+        // Attempt to check & promote any waiting queued plan before blocking
+        try {
+            const { checkAndActivateQueuedSubscription } = require('../utils/subscriptionManager');
+            const fullTenant = await Tenant.findById(tenantId);
+            if (fullTenant && fullTenant.subscriptionQueue && fullTenant.subscriptionQueue.length > 0) {
+                const promoted = await checkAndActivateQueuedSubscription(fullTenant);
+                if (promoted && fullTenant.subscription?.isActive && (new Date() <= new Date(fullTenant.subscription.endDate))) {
+                    tenantData = fullTenant.toObject();
+                    req.tenant = tenantData;
+                    return next();
+                }
+            }
+        } catch (e) {
+            console.error('Queue promotion error in middleware:', e);
+        }
+
+        if (isSubExpired) {
+            return res.status(403).json({ error: 'Subscription expired. Please renew.' });
+        }
+        return res.status(403).json({ error: 'Subscription is inactive. Please contact support.' });
     }
 
     req.tenant = tenantData;
