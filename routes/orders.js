@@ -24,6 +24,13 @@ const getDateRangeFilter = (range, startDate, endDate) => {
     start.setHours(0, 0, 0, 0);
     end = new Date(now);
     end.setHours(23, 59, 59, 999);
+  } else if (range === 'yesterday') {
+    start = new Date(now);
+    start.setDate(now.getDate() - 1);
+    start.setHours(0, 0, 0, 0);
+    end = new Date(now);
+    end.setDate(now.getDate() - 1);
+    end.setHours(23, 59, 59, 999);
   } else if (range === 'this_week') {
     const day = now.getDay();
     const diff = now.getDate() - day + (day === 0 ? -6 : 1); // Monday start
@@ -32,18 +39,39 @@ const getDateRangeFilter = (range, startDate, endDate) => {
     start.setHours(0, 0, 0, 0);
     end = new Date(now);
     end.setHours(23, 59, 59, 999);
+  } else if (range === 'last_7_days') {
+    start = new Date(now);
+    start.setDate(now.getDate() - 6);
+    start.setHours(0, 0, 0, 0);
+    end = new Date(now);
+    end.setHours(23, 59, 59, 999);
   } else if (range === 'this_month') {
     start = new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0, 0);
     end = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59, 999);
-  } else if (range === 'custom' && startDate && endDate) {
-    start = new Date(startDate);
-    start.setHours(0, 0, 0, 0);
-    end = new Date(endDate);
-    end.setHours(23, 59, 59, 999);
+  } else if (range === 'custom' || startDate || endDate) {
+    if (startDate && endDate) {
+      start = new Date(startDate);
+      start.setHours(0, 0, 0, 0);
+      end = new Date(endDate);
+      end.setHours(23, 59, 59, 999);
+    } else if (startDate) {
+      start = new Date(startDate);
+      start.setHours(0, 0, 0, 0);
+      end = new Date(startDate);
+      end.setHours(23, 59, 59, 999);
+    } else if (endDate) {
+      start = new Date('2020-01-01T00:00:00.000Z');
+      end = new Date(endDate);
+      end.setHours(23, 59, 59, 999);
+    }
   }
 
   if (start && end) {
     return { createdAt: { $gte: start, $lte: end } };
+  } else if (start) {
+    return { createdAt: { $gte: start } };
+  } else if (end) {
+    return { createdAt: { $lte: end } };
   }
   return {};
 };
@@ -863,8 +891,13 @@ router.get('/', auth, async (req, res) => {
         ]
       };
 
+      const statsMatch = {
+        ...tenantMatch,
+        ...(dateFilter.createdAt ? { createdAt: dateFilter.createdAt } : {})
+      };
+
       const statsAgg = await Order.aggregate([
-        { $match: tenantMatch },
+        { $match: statsMatch },
         {
           $group: {
             _id: null,
