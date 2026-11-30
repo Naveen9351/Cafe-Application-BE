@@ -72,9 +72,20 @@ app.use(cors({
     'x-tenant-id',
     'Origin',
     'Accept',
-    'X-Requested-With'
+    'X-Requested-With',
+    'Cache-Control',
+    'cache-control',
+    'Pragma',
+    'pragma',
+    'Expires',
+    'expires',
+    'If-Modified-Since',
+    'x-branch-id',
+    'x-customer-token',
+    'x-api-key'
   ],
-  exposedHeaders: ['X-Response-Time']
+  exposedHeaders: ['X-Response-Time'],
+  optionsSuccessStatus: 200
 }));
 
 app.use(express.json({
