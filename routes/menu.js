@@ -11,6 +11,7 @@ const checkRole = require('../middleware/checkRole');
 const MenuItem = require('../models/MenuItem');
 const Tenant = require('../models/Tenant');
 const { resolveFoodImage } = require('../utils/foodImageResolver');
+const { computeTenantMenuAvailability } = require('../utils/availabilityEngine');
 
 // Configure Cloudinary
 try {
@@ -187,6 +188,29 @@ router.get('/', async (req, res) => {
       if (idKey) seen.add(idKey);
       if (nameCatKey) seen.add(nameCatKey);
       uniqueItems.push(item);
+    }
+
+    // Attach real-time stock availability (accounting for Cart Holds & Pending Orders)
+    if (tenantId && mongoose.Types.ObjectId.isValid(tenantId) && uniqueItems.length > 0) {
+      try {
+        const { items: availMap } = await computeTenantMenuAvailability(tenantId, {
+          excludeSessionId: req.query.sessionId || null
+        });
+        for (const item of uniqueItems) {
+          const info = availMap[String(item._id)];
+          if (info) {
+            item.isStockOut = Boolean(info.isOutOfStock);
+            item.variantAvailability = info.variants || {};
+            item.maxPortions = info.maxPortions;
+          } else {
+            item.isStockOut = false;
+            item.variantAvailability = {};
+            item.maxPortions = null;
+          }
+        }
+      } catch (availErr) {
+        console.warn('Availability enrichment warning:', availErr.message);
+      }
     }
 
     res.json(uniqueItems);

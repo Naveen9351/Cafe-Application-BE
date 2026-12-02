@@ -463,7 +463,7 @@ router.post('/copilot', [auth, checkModuleAccess(MODULE_KEYS.AI_COPILOT)], async
     const totalRev = validOrders.reduce((sum, o) => sum + getOrderAmount(o), 0);
     const effectiveRev = completedRev > 0 ? completedRev : totalRev;
     const avgOrderValue = completedOrders.length > 0 ? Math.round(completedRev / completedOrders.length) : (validOrders.length > 0 ? Math.round(totalRev / validOrders.length) : 0);
-    const lowStockItems = inventory.filter(i => (Number(i.quantity) || 0) <= (Number(i.minThreshold) || 10));
+    const lowStockItems = inventory.filter(i => (Number(i.currentStock ?? i.quantity) || 0) <= (Number(i.threshold ?? i.minThreshold) || 10));
 
     // Khata Dues
     const pendingKhata = (khataList || []).filter(k => k.status !== 'settled');
@@ -639,7 +639,7 @@ The following **${lowStockItems.length} raw ingredients** are currently at or be
 
 | Ingredient | Current Stock | Minimum Required | Unit |
 |---|---|---|---|
-${lowStockItems.map(i => `| ${i.itemName} | ${i.quantity} | ${i.minThreshold || 10} | ${i.unit} |`).join('\n')}
+${lowStockItems.map(i => `| ${i.itemName} | ${i.currentStock ?? i.quantity ?? 0} | ${i.threshold ?? i.minThreshold ?? 10} | ${i.baseUnit || i.unit || ''} |`).join('\n')}
 
 Please review your purchase orders to ensure kitchen supplies remain uninterrupted.`
         : `### Inventory & Safety Threshold Status for ${businessName}
@@ -746,7 +746,7 @@ router.post('/report-insights', [auth, checkModuleAccess(MODULE_KEYS.AI_COPILOT)
     const totalKhataOutstanding = pendingKhata.reduce((acc, k) => acc + (Number(k.borrowAmount || k.remainingAmount || k.totalBill) || 0), 0);
 
     // Low stock items
-    const lowStockCount = inventory.filter(i => (Number(i.quantity) || 0) <= (Number(i.minThreshold) || 10)).length;
+    const lowStockCount = inventory.filter(i => (Number(i.currentStock ?? i.quantity) || 0) <= (Number(i.threshold ?? i.minThreshold) || 10)).length;
 
     // AI Prompt for Sarvam LLM
     const reportPrompt = `You are the Lead Financial Analyst and Operations Director reviewing official business records for ${businessName}.

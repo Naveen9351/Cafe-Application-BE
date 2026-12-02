@@ -6,7 +6,16 @@ const MenuItem = require('../models/MenuItem');
 const auth = require('../middleware/auth');
 const checkRole = require('../middleware/checkRole');
 const mongoose = require('mongoose');
-const deductStockForOrder = require('../utils/stockDeductor');
+const CartReservation = require('../models/CartReservation');
+const {
+  deductOrderInventoryIfNeeded,
+  applyDispositionToOrderItem,
+  cancelOrderWithDisposition
+} = require('../utils/inventoryEngine');
+const {
+  computeTenantMenuAvailability,
+  syncAndBroadcastAvailability
+} = require('../utils/availabilityEngine');
 const Customer = require('../models/Customer');
 const Table = require('../models/Table');
 const Tenant = require('../models/Tenant');
@@ -358,6 +367,39 @@ router.post(
       let calculatedPaymentStatus = paymentStatus || (initialPaidAmount >= total && total > 0 ? 'paid' : (initialPaidAmount > 0 ? 'partial' : 'pending'));
       const finalStatus = req.body.isDirect ? 'served' : (status || 'pending');
 
+      // 2.5 Concurrency & Real-Time Stock Cap Check (before creating order)
+      try {
+        const { items: availMap } = await computeTenantMenuAvailability(tenantId, {
+          excludeSessionId: req.body.sessionId || null
+        });
+        const requestedByKey = new Map();
+        for (const oi of orderItems) {
+          if (!oi.item) continue;
+          const mId = String(oi.item);
+          const vName = String(oi.variant?.name || 'Default').trim() || 'Default';
+          const key = `${mId}::${vName}`;
+          const prev = requestedByKey.get(key) || { mId, vName, name: oi.name, qty: 0 };
+          prev.qty += Number(oi.quantity) || 1;
+          requestedByKey.set(key, prev);
+        }
+
+        for (const reqEntry of requestedByKey.values()) {
+          const dishAvail = availMap[reqEntry.mId];
+          if (!dishAvail || !dishAvail.trackingEnabled || !dishAvail.auto86Enabled) continue;
+          const varAvail = dishAvail.variants?.[reqEntry.vName] || dishAvail;
+          if (varAvail.maxPortions !== null && varAvail.maxPortions !== undefined && reqEntry.qty > varAvail.maxPortions) {
+            return res.status(409).json({
+              success: false,
+              code: 'INSUFFICIENT_STOCK',
+              error: `Stock update: Ab sirf ${varAvail.maxPortions} ${reqEntry.name} available hain. Kripya cart refresh karein.`,
+              maxPortions: varAvail.maxPortions
+            });
+          }
+        }
+      } catch (availErr) {
+        console.warn('Pre-order stock availability check warning:', availErr.message);
+      }
+
       // 3. Create Order with Meaningful Compact ID (e.g. NAV-2204)
       const effectiveCustName = customerDetails?.name || req.body.customerName || 'Guest';
       const baseOrderNumber = req.body.orderNumber || generateMeaningfulOrderNumber({
@@ -423,8 +465,20 @@ router.post(
 
       await newOrder.save();
 
-      // Deduct inventory stock asynchronously in background (non-blocking)
-      setImmediate(() => deductStockForOrder(newOrder));
+      // Strict Stage Rule:
+      // - Stage 1 (pending QR order) = ZERO shelf stock deduction (only virtual hold until accepted)
+      // - Stage 2+ (POS KOT / Quick Bill / preparing / served) = Atomic idempotent deduction
+      if (finalStatus !== 'pending') {
+        await deductOrderInventoryIfNeeded(newOrder, {
+          actorName: req.body.staffName || 'POS Counter',
+          sessionId: req.body.sessionId || null
+        }).catch(err => console.error('Order stock deduction error:', err.message));
+      } else {
+        if (req.body.sessionId) {
+          await CartReservation.deleteMany({ tenantId, sessionId: String(req.body.sessionId) }).catch(() => {});
+        }
+        await syncAndBroadcastAvailability(tenantId).catch(() => {});
+      }
 
       // Increment Tenant Order Count atomically
       Tenant.updateOne({ _id: tenantId }, { $inc: { 'subscription.orderCount': 1 } }).exec().catch(() => {});
@@ -1393,10 +1447,126 @@ router.get('/item-summary', auth, async (req, res) => {
   }
 });
 
+// Helper to release table back to 'available' if no active orders remain on it
+async function releaseTableIfEmpty(order) {
+  if (!order?.tableNumber || !order?.tenantId || !Table) return;
+  try {
+    const remainingOrders = await Order.countDocuments({
+      tenantId: order.tenantId,
+      tableNumber: order.tableNumber,
+      status: { $nin: ['completed', 'cancelled'] }
+    });
+    if (remainingOrders === 0) {
+      const cleanNum = order.tableNumber.replace(/^Table\s*/i, '');
+      await Table.updateMany(
+        {
+          tenantId: order.tenantId,
+          $or: [
+            { tableNumber: order.tableNumber },
+            { tableNumber: `Table ${cleanNum}` },
+            { tableNumber: cleanNum }
+          ]
+        },
+        { $set: { status: 'available', customerName: '', occupiedAt: null, activeOrdersCount: 0 } }
+      );
+    }
+  } catch (err) {
+    console.warn('Table release warning:', err.message);
+  }
+}
+
+// ACCEPT Pending Order (Stage 1 -> Stage 2: PREPARING) & Execute Atomic Inventory Deduction
+router.put('/:id/accept', auth, checkRole(['admin', 'manager', 'cashier', 'staff', 'kitchen', 'chef']), async (req, res) => {
+  try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ error: 'Invalid Order ID' });
+    }
+
+    const filter = { _id: req.params.id };
+    if (req.user.role !== 'super_admin' && req.user.tenantId) {
+      filter.tenantId = req.user.tenantId;
+    }
+
+    const order = await Order.findOne(filter);
+    if (!order) return res.status(404).json({ error: 'Order not found or unauthorized' });
+    if (order.status === 'cancelled') {
+      return res.status(400).json({ error: 'Cannot accept a cancelled order' });
+    }
+
+    order.status = 'preparing';
+    for (const item of order.items || []) {
+      if (item.itemStatus === 'pending') item.itemStatus = 'preparing';
+    }
+    if (req.body.estimatedTime !== undefined && req.body.estimatedTime !== null) {
+      order.estimatedTime = Number(req.body.estimatedTime) > 0 ? Number(req.body.estimatedTime) : null;
+    }
+
+    await order.save();
+
+    await deductOrderInventoryIfNeeded(order, {
+      actorName: req.user?.name || req.user?.role || 'Kitchen',
+      actorId: req.user?.id || null
+    });
+
+    if (global.io && order.tenantId) {
+      global.io.to(order.tenantId.toString()).emit('orderUpdate', order);
+      global.io.to(order.tenantId.toString()).emit('ordersRefresh');
+      global.io.to(order.tenantId.toString()).emit('newKOT', {
+        orderId: order._id,
+        orderNumber: order.orderNumber,
+        tableNumber: order.tableNumber,
+        items: order.items
+      });
+    }
+
+    res.json({ success: true, order });
+  } catch (err) {
+    console.error('Accept order error:', err);
+    res.status(err.statusCode || 500).json({ error: err.message || 'Failed to accept order' });
+  }
+});
+
+// CANCEL Order with Item-by-Item Disposition (RESTORE vs WASTAGE) & Auto-Refund
+router.put('/:id/cancel', auth, checkRole(['admin', 'manager', 'cashier']), async (req, res) => {
+  try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ error: 'Invalid Order ID' });
+    }
+
+    const filter = { _id: req.params.id };
+    if (req.user.role !== 'super_admin' && req.user.tenantId) {
+      filter.tenantId = req.user.tenantId;
+    }
+
+    const order = await Order.findOne(filter);
+    if (!order) return res.status(404).json({ error: 'Order not found or unauthorized' });
+
+    const { itemDispositions = [], reason = '' } = req.body;
+    const cancelRes = await cancelOrderWithDisposition(order, {
+      itemDispositions,
+      reason,
+      actorName: req.user?.name || req.user?.role || 'Staff',
+      actorId: req.user?.id || null
+    });
+
+    await releaseTableIfEmpty(cancelRes.order);
+
+    if (global.io && cancelRes.order.tenantId) {
+      global.io.to(cancelRes.order.tenantId.toString()).emit('orderUpdate', cancelRes.order);
+      global.io.to(cancelRes.order.tenantId.toString()).emit('ordersRefresh');
+    }
+
+    res.json({ success: true, ...cancelRes });
+  } catch (err) {
+    console.error('Cancel order error:', err);
+    res.status(500).json({ error: err.message || 'Failed to cancel order' });
+  }
+});
+
 // UPDATE Order Status (Admin/Staff with strict Tenant Scoping)
 router.put('/:id/status', auth, async (req, res) => {
   try {
-    const { status, paymentStatus, paymentMethod, estimatedTime } = req.body;
+    const { status, paymentStatus, paymentMethod, estimatedTime, itemDispositions, reason } = req.body;
 
     if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
       return res.status(400).json({ error: 'Invalid Order ID' });
@@ -1412,60 +1582,59 @@ router.put('/:id/status', auth, async (req, res) => {
       filter.tenantId = req.user.tenantId;
     }
 
-    const updateFields = {};
-    if (status) updateFields.status = status;
-    if (paymentStatus) updateFields.paymentStatus = paymentStatus;
-    if (paymentMethod) updateFields.paymentMethod = paymentMethod;
-    if (estimatedTime !== undefined && estimatedTime !== null) {
-      updateFields.estimatedTime = Number(estimatedTime) > 0 ? Number(estimatedTime) : null;
-    }
-
     const existingOrder = await Order.findOne(filter);
     if (!existingOrder) return res.status(404).json({ error: 'Order not found or unauthorized' });
 
-    const wasCancelledBefore = existingOrder.status === 'cancelled';
-    const isNowCancelled = status === 'cancelled';
-
-    const order = await Order.findOneAndUpdate(
-      filter,
-      updateFields,
-      { new: true }
-    );
-
-    if (!order) return res.status(404).json({ error: 'Order not found or unauthorized' });
-
-    // If order was newly cancelled, adjust customer metrics if customer exists
-    if (!wasCancelledBefore && isNowCancelled && order && order.customerDetails?.phone) {
-      try {
-        const cleanPhone = String(order.customerDetails.phone).replace(/[^0-9]/g, '');
-        const orderAmount = Number(order.settledAmount || order.total || 0);
-        const pts = order.loyaltyPointsEarned || Math.round((order.subTotal || 0) * 0.05);
-
-        await Customer.findOneAndUpdate(
-          { tenantId: order.tenantId, phone: cleanPhone },
-          {
-            $inc: {
-              totalSpent: -orderAmount,
-              visitCount: -1,
-              loyaltyPoints: -pts
-            }
-          }
-        );
-        const targetCust = await Customer.findOne({ tenantId: order.tenantId, phone: cleanPhone });
-        if (targetCust) {
-          if (targetCust.totalSpent < 0) targetCust.totalSpent = 0;
-          if (targetCust.visitCount < 0) targetCust.visitCount = 0;
-          if (targetCust.loyaltyPoints < 0) targetCust.loyaltyPoints = 0;
-          await targetCust.save();
-        }
-      } catch (crmErr) {
-        console.error('Error adjusting customer for cancelled order:', crmErr);
+    if (status === 'cancelled') {
+      const allowedCancelRoles = ['super_admin', 'admin', 'manager', 'cashier'];
+      if (!allowedCancelRoles.includes(String(req.user.role || '').toLowerCase())) {
+        return res.status(403).json({ error: 'Only Admin, Manager, or Cashier can cancel orders' });
       }
+
+      const cancelRes = await cancelOrderWithDisposition(existingOrder, {
+        itemDispositions: Array.isArray(itemDispositions) ? itemDispositions : [],
+        reason: reason || '',
+        actorName: req.user?.name || req.user?.role || 'Staff',
+        actorId: req.user?.id || null
+      });
+
+      await releaseTableIfEmpty(cancelRes.order);
+
+      if (global.io && cancelRes.order.tenantId) {
+        global.io.to(cancelRes.order.tenantId.toString()).emit('orderUpdate', cancelRes.order);
+        global.io.to(cancelRes.order.tenantId.toString()).emit('ordersRefresh');
+      }
+
+      return res.json(cancelRes.order);
+    }
+
+    if (status) existingOrder.status = status;
+    if (paymentStatus) existingOrder.paymentStatus = paymentStatus;
+    if (paymentMethod) existingOrder.paymentMethod = paymentMethod;
+    if (estimatedTime !== undefined && estimatedTime !== null) {
+      existingOrder.estimatedTime = Number(estimatedTime) > 0 ? Number(estimatedTime) : null;
+    }
+
+    if (status === 'preparing') {
+      for (const item of existingOrder.items || []) {
+        if (item.itemStatus === 'pending') item.itemStatus = 'preparing';
+      }
+    }
+
+    const order = await existingOrder.save();
+
+    // Deduct stock when moving out of pending (idempotent per item)
+    if (order.status && order.status !== 'pending' && order.status !== 'cancelled') {
+      await deductOrderInventoryIfNeeded(order, {
+        actorName: req.user?.name || req.user?.role || 'Staff',
+        actorId: req.user?.id || null
+      }).catch(err => console.error('Status change deduction error:', err.message));
     }
 
     // Emit update to tenant room
     if (global.io && order.tenantId) {
       global.io.to(order.tenantId.toString()).emit('orderUpdate', order);
+      global.io.to(order.tenantId.toString()).emit('ordersRefresh');
     }
 
     res.json(order);
@@ -2045,7 +2214,9 @@ router.post('/:id/append-items', auth, async (req, res) => {
 
     await order.save();
 
-    setImmediate(() => deductStockForOrder(order));
+    await deductOrderInventoryIfNeeded(order, {
+      actorName: req.user?.name || req.user?.role || 'POS'
+    }).catch(err => console.error('Append-items stock deduction error:', err.message));
 
     if (global.io && order.tenantId) {
       global.io.to(order.tenantId.toString()).emit('orderUpdate', order);
@@ -2079,17 +2250,85 @@ router.put('/:id', auth, async (req, res) => {
       filter.tenantId = req.user.tenantId;
     }
 
-    const { items, totalAmount, total, status, notes } = req.body;
+    const { items, totalAmount, total, status, notes, removedItemDisposition } = req.body;
+    const existingOrder = await Order.findOne(filter);
+    if (!existingOrder) return res.status(404).json({ error: 'Order not found or unauthorized' });
+
     const updateFields = {};
 
     if (Array.isArray(items)) {
-      const calculatedSubTotal = items.reduce((sum, it) => sum + ((Number(it.price) || 0) * (Number(it.quantity) || 1)), 0);
-      const roundedSubTotal = Math.round(calculatedSubTotal * 100) / 100;
-      updateFields.items = items;
-      updateFields.subTotal = roundedSubTotal;
+      const prevItems = existingOrder.items || [];
+      const prevById = new Map(prevItems.map(it => [String(it._id), it]));
 
-      const existingOrder = await Order.findOne(filter).select('taxAmount discountAmount paymentStatus');
-      if (!existingOrder) return res.status(404).json({ error: 'Order not found or unauthorized' });
+      // Preserve inventoryDeducted + deductionSnapshot on existing lines so edits never trigger double-deduction
+      const mergedItems = items.map(it => {
+        const prev = it._id ? prevById.get(String(it._id)) : null;
+        if (prev) {
+          return {
+            ...it,
+            inventoryDeducted: prev.inventoryDeducted,
+            deductionSnapshot: prev.deductionSnapshot,
+            itemCancelDisposition: prev.itemCancelDisposition
+          };
+        }
+        return it;
+      });
+
+      // Handle any already-deducted items that were removed or reduced in quantity
+      const newIds = new Set(mergedItems.map(it => it._id ? String(it._id) : null).filter(Boolean));
+      const dispAction = removedItemDisposition?.action === 'RESTORE' ? 'RESTORE' : 'WASTAGE';
+      const dispReason = removedItemDisposition?.reason || 'Removed/reduced on POS';
+
+      for (const prev of prevItems) {
+        if (!prev.inventoryDeducted) continue;
+        const prevIdStr = String(prev._id);
+        const updatedMatch = mergedItems.find(it => it._id && String(it._id) === prevIdStr);
+
+        if (!newIds.has(prevIdStr)) {
+          await applyDispositionToOrderItem({
+            tenantId: existingOrder.tenantId,
+            orderId: existingOrder._id,
+            orderNumber: existingOrder.orderNumber,
+            orderItem: prev,
+            action: dispAction,
+            reason: dispReason,
+            actorName: req.user?.name || req.user?.role || 'POS',
+            actorId: req.user?.id || null
+          });
+        } else if (updatedMatch && Number(updatedMatch.quantity) < Number(prev.quantity)) {
+          // Proportional disposition for reduced quantity
+          const prevQty = Math.max(1, Number(prev.quantity) || 1);
+          const diffQty = prevQty - Math.max(0, Number(updatedMatch.quantity) || 0);
+          const ratio = diffQty / prevQty;
+          const partialClone = {
+            ...prev.toObject(),
+            deductionSnapshot: (prev.deductionSnapshot || []).map(s => ({
+              ...s.toObject?.() || s,
+              quantity: Math.round((Number(s.quantity) || 0) * ratio * 10000) / 10000
+            }))
+          };
+          await applyDispositionToOrderItem({
+            tenantId: existingOrder.tenantId,
+            orderId: existingOrder._id,
+            orderNumber: existingOrder.orderNumber,
+            orderItem: partialClone,
+            action: dispAction,
+            reason: `${dispReason} (Qty reduced by ${diffQty})`,
+            actorName: req.user?.name || req.user?.role || 'POS',
+            actorId: req.user?.id || null
+          });
+          // Scale remaining snapshot down on the kept item
+          updatedMatch.deductionSnapshot = (prev.deductionSnapshot || []).map(s => ({
+            ...s.toObject?.() || s,
+            quantity: Math.round((Number(s.quantity) || 0) * (1 - ratio) * 10000) / 10000
+          }));
+        }
+      }
+
+      const calculatedSubTotal = mergedItems.reduce((sum, it) => sum + ((Number(it.price) || 0) * (Number(it.quantity) || 1)), 0);
+      const roundedSubTotal = Math.round(calculatedSubTotal * 100) / 100;
+      updateFields.items = mergedItems;
+      updateFields.subTotal = roundedSubTotal;
 
       const tax = Number(existingOrder.taxAmount) || 0;
       const discount = Number(existingOrder.discountAmount) || 0;
@@ -2105,8 +2344,8 @@ router.put('/:id', auth, async (req, res) => {
       updateFields.totalAmount = resolvedTotal;
 
       // Update paidAmount based on items' paid status
-      const allItemsPaid = items.length > 0 && items.every(it => it.isPaid);
-      const calculatedItemPaid = items.reduce((sum, it) => it.isPaid ? sum + (Number(it.price) * (Number(it.quantity) || 1)) : sum, 0);
+      const allItemsPaid = mergedItems.length > 0 && mergedItems.every(it => it.isPaid);
+      const calculatedItemPaid = mergedItems.reduce((sum, it) => it.isPaid ? sum + (Number(it.price) * (Number(it.quantity) || 1)) : sum, 0);
 
       if (allItemsPaid) {
         updateFields.paidAmount = resolvedTotal;
@@ -2126,7 +2365,14 @@ router.put('/:id', auth, async (req, res) => {
     const order = await Order.findOneAndUpdate(filter, { $set: updateFields }, { new: true });
     if (!order) return res.status(404).json({ error: 'Order not found or unauthorized' });
 
-    setImmediate(() => deductStockForOrder(order));
+    if (order.status !== 'pending' && order.status !== 'cancelled') {
+      await deductOrderInventoryIfNeeded(order, {
+        actorName: req.user?.name || req.user?.role || 'POS',
+        actorId: req.user?.id || null
+      }).catch(err => console.error('Order update deduction error:', err.message));
+    }
+
+    await syncAndBroadcastAvailability(order.tenantId).catch(() => {});
 
     if (global.io && order.tenantId) {
       global.io.to(order.tenantId.toString()).emit('orderUpdate', order);
@@ -2141,53 +2387,12 @@ router.put('/:id', auth, async (req, res) => {
   }
 });
 
-// DELETE Order (Admin/Staff)
+// DELETE Order — Strictly Blocked for Anti-Theft & Audit Integrity
 router.delete('/:id', auth, async (req, res) => {
-  try {
-    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
-      return res.status(400).json({ error: 'Invalid Order ID' });
-    }
-
-    const filter = { _id: req.params.id };
-    if (req.user.role !== 'super_admin' && req.user.tenantId) {
-      filter.tenantId = req.user.tenantId;
-    }
-
-    const order = await Order.findOneAndDelete(filter);
-    if (!order) return res.status(404).json({ error: 'Order not found or unauthorized' });
-
-    // If no more active orders exist for this table, set table status to 'available'
-    if (order.tableNumber && order.tenantId && Table) {
-      const remainingOrders = await Order.countDocuments({
-        tenantId: order.tenantId,
-        tableNumber: order.tableNumber,
-        status: { $nin: ['completed', 'cancelled'] }
-      });
-      if (remainingOrders === 0) {
-        await Table.updateMany(
-          {
-            tenantId: order.tenantId,
-            $or: [
-              { tableNumber: order.tableNumber },
-              { tableNumber: `Table ${order.tableNumber.replace(/^Table\s*/i, '')}` },
-              { tableNumber: order.tableNumber.replace(/^Table\s*/i, '') }
-            ]
-          },
-          { $set: { status: 'available', customerName: '', occupiedAt: null, activeOrdersCount: 0 } }
-        );
-      }
-    }
-
-    if (global.io && order.tenantId) {
-      global.io.to(order.tenantId.toString()).emit('orderDeleted', { id: req.params.id });
-      global.io.to(order.tenantId.toString()).emit('ordersRefresh');
-    }
-
-    res.json({ message: 'Order deleted successfully' });
-  } catch (err) {
-    console.error("Delete order error:", err);
-    res.status(500).json({ error: 'Server error' });
-  }
+  return res.status(403).json({
+    error: 'Orders cannot be deleted. Please cancel the order using Restore or Wastage disposition.',
+    code: 'ORDER_DELETE_FORBIDDEN'
+  });
 });
 
 module.exports = router;

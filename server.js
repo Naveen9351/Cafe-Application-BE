@@ -137,6 +137,9 @@ app.use('/api/invoices', require('./routes/invoices'));
 app.use('/api/whatsapp', require('./routes/whatsapp'));
 app.use('/api/admin', require('./routes/admin'));
 app.use('/api/analytics', require('./routes/analytics'));
+app.use('/api/inventory', require('./routes/inventory'));
+app.use('/api/recipes', require('./routes/recipes'));
+app.use('/api/wastage', require('./routes/wastage'));
 
 // Serve Frontend static build on the same port (unified single-port fullstack)
 const clientBuildPath = path.join(__dirname, '../Cafe-Application-FE/build');

@@ -2,11 +2,15 @@ const mongoose = require('mongoose');
 const express = require('express');
 const router = express.Router();
 const KhataRecord = require('../models/KhataRecord');
+const Supplier = require('../models/Supplier');
+const PurchaseInvoice = require('../models/PurchaseInvoice');
 const Order = require('../models/Order');
 const User = require('../models/User');
 const auth = require('../middleware/auth');
+const checkRole = require('../middleware/checkRole');
 const checkModuleAccess = require('../middleware/checkModuleAccess');
 const { MODULE_KEYS } = require('../config/subscriptionPlans');
+const { roundCurrency } = require('../utils/unitConverter');
 
 // Guard all Khata routes with module access check
 router.use([auth, checkModuleAccess(MODULE_KEYS.KHATA_LEDGER)]);
@@ -347,6 +351,151 @@ router.post('/customer-payment', auth, async (req, res) => {
         });
     } catch (err) {
         console.error('Customer payment error:', err);
+        res.status(500).json({ success: false, error: err.message });
+    }
+});
+
+// =============================================================================
+// TWO-WAY SMART KHATA (CUSTOMER RECEIVABLES VS SUPPLIER PAYABLES)
+// =============================================================================
+
+/**
+ * @route   GET /api/khata/two-way-summary
+ * @desc    Returns unified cashflow summary: You'll Get vs You'll Give vs Net Market Balance
+ */
+router.get('/two-way-summary', auth, async (req, res) => {
+    try {
+        const tenantId = await getTenantId(req);
+        const query = tenantId
+            ? { $or: [{ tenantId }, { tenantId: String(tenantId) }] }
+            : {};
+
+        const isAdminOrMgr = ['super_admin', 'admin', 'manager'].includes(String(req.user?.role || '').toLowerCase());
+
+        const [customerRecords, suppliers] = await Promise.all([
+            KhataRecord.find({ ...query, status: { $ne: 'settled' } }).select('customerPhone customerName borrowAmount').lean(),
+            isAdminOrMgr ? Supplier.find({ tenantId }).select('currentBalance').lean() : Promise.resolve([])
+        ]);
+
+        const youWillGet = roundCurrency(customerRecords.reduce((s, r) => s + Math.max(0, Number(r.borrowAmount) || 0), 0));
+        const uniqueCustomers = new Set(customerRecords.map(r => r.customerPhone !== 'N/A' ? r.customerPhone : r.customerName));
+
+        const youWillGive = roundCurrency(suppliers.reduce((s, sup) => s + Math.max(0, Number(sup.currentBalance) || 0), 0));
+        const supplierAdvance = roundCurrency(suppliers.reduce((s, sup) => s + (Number(sup.currentBalance) < 0 ? Math.abs(Number(sup.currentBalance)) : 0), 0));
+        const suppliersWithDue = suppliers.filter(s => (Number(s.currentBalance) || 0) > 0).length;
+
+        res.json({
+            success: true,
+            youWillGet,
+            customerCount: uniqueCustomers.size,
+            youWillGive: isAdminOrMgr ? youWillGive : 0,
+            supplierAdvance: isAdminOrMgr ? supplierAdvance : 0,
+            supplierCount: isAdminOrMgr ? suppliersWithDue : 0,
+            netMarketBalance: isAdminOrMgr ? roundCurrency(youWillGet - youWillGive) : youWillGet,
+            canViewSuppliers: isAdminOrMgr
+        });
+    } catch (err) {
+        console.error('Two-way summary error:', err);
+        res.status(500).json({ success: false, error: err.message });
+    }
+});
+
+/**
+ * @route   GET /api/khata/suppliers
+ * @desc    List all raw material suppliers & their balances (Admin/Manager only)
+ */
+router.get('/suppliers', auth, checkRole(['admin', 'manager']), async (req, res) => {
+    try {
+        const tenantId = await getTenantId(req);
+        const suppliers = await Supplier.find({ tenantId }).sort({ currentBalance: -1, name: 1 }).lean();
+        res.json({ success: true, suppliers });
+    } catch (err) {
+        res.status(500).json({ success: false, error: err.message });
+    }
+});
+
+/**
+ * @route   POST /api/khata/suppliers
+ * @desc    Create a new raw material supplier
+ */
+router.post('/suppliers', auth, checkRole(['admin', 'manager']), async (req, res) => {
+    try {
+        const tenantId = await getTenantId(req);
+        const { name, phone, category, gstin, address, openingBalance = 0 } = req.body;
+        if (!name || !phone) {
+            return res.status(400).json({ success: false, error: 'Supplier name and phone are required' });
+        }
+        const supplier = await Supplier.create({
+            tenantId,
+            name: String(name).trim(),
+            phone: String(phone).trim(),
+            category: category || 'General Supplies',
+            gstin: gstin || '',
+            address: address || '',
+            currentBalance: Number(openingBalance) || 0
+        });
+        res.status(201).json({ success: true, supplier });
+    } catch (err) {
+        res.status(500).json({ success: false, error: err.message });
+    }
+});
+
+/**
+ * @route   GET /api/khata/suppliers/:id/bills
+ * @desc    List purchase invoices & payment settlements for a supplier
+ */
+router.get('/suppliers/:id/bills', auth, checkRole(['admin', 'manager']), async (req, res) => {
+    try {
+        const tenantId = await getTenantId(req);
+        const [supplier, bills] = await Promise.all([
+            Supplier.findOne({ _id: req.params.id, tenantId }).lean(),
+            PurchaseInvoice.find({ tenantId, supplierId: req.params.id }).sort({ createdAt: -1 }).lean()
+        ]);
+        if (!supplier) return res.status(404).json({ success: false, error: 'Supplier not found' });
+        res.json({ success: true, supplier, bills });
+    } catch (err) {
+        res.status(500).json({ success: false, error: err.message });
+    }
+});
+
+/**
+ * @route   POST /api/khata/suppliers/:id/settle
+ * @desc    Record a payment made to a supplier, reducing currentBalance & generating WhatsApp slip text
+ */
+router.post('/suppliers/:id/settle', auth, checkRole(['admin', 'manager']), async (req, res) => {
+    try {
+        const tenantId = await getTenantId(req);
+        const { amount, paymentMode = 'UPI', referenceNo = '', notes = '' } = req.body;
+        const payAmount = Number(amount);
+        if (!payAmount || payAmount <= 0) {
+            return res.status(400).json({ success: false, error: 'Valid payment amount is required' });
+        }
+
+        const supplier = await Supplier.findOne({ _id: req.params.id, tenantId });
+        if (!supplier) return res.status(404).json({ success: false, error: 'Supplier not found' });
+
+        const prevBalance = Number(supplier.currentBalance) || 0;
+        supplier.currentBalance = roundCurrency(prevBalance - payAmount);
+        supplier.totalPaid = roundCurrency((supplier.totalPaid || 0) + payAmount);
+        supplier.settlementHistory.push({
+            amount: payAmount,
+            paymentMode: ['Cash', 'UPI', 'Bank_Transfer', 'Cheque'].includes(paymentMode) ? paymentMode : 'UPI',
+            paidAt: new Date(),
+            referenceNo,
+            notes,
+            recordedBy: req.user?.name || req.user?.email || 'Admin'
+        });
+        await supplier.save();
+
+        const whatsappSlipText = `Payment Confirmation Slip\nSupplier: ${supplier.name}\nPaid Amount: ₹${payAmount.toLocaleString('en-IN')} (${paymentMode})${referenceNo ? `\nRef/UTR: ${referenceNo}` : ''}\nPrevious Balance: ₹${prevBalance.toLocaleString('en-IN')}\nRemaining Balance: ₹${supplier.currentBalance.toLocaleString('en-IN')}\nThank you!`;
+
+        res.json({
+            success: true,
+            supplier,
+            whatsappSlipText
+        });
+    } catch (err) {
+        console.error('Supplier settle error:', err);
         res.status(500).json({ success: false, error: err.message });
     }
 });

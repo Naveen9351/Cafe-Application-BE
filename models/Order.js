@@ -48,7 +48,22 @@ const orderSchema = new mongoose.Schema({
       isPaid: { type: Boolean, default: false },
       paidAt: { type: Date },
       itemPaymentMethod: { type: String },
-      isDirect: { type: Boolean, default: false }
+      isDirect: { type: Boolean, default: false },
+      inventoryDeducted: { type: Boolean, default: false },
+      deductionSnapshot: [
+        {
+          inventoryId: { type: mongoose.Schema.Types.ObjectId, ref: 'Inventory' },
+          batchId: { type: mongoose.Schema.Types.ObjectId, ref: 'InventoryBatch' },
+          quantity: { type: Number },
+          costPerBaseUnit: { type: Number },
+          usedFallback: { type: Boolean, default: false }
+        }
+      ],
+      itemCancelDisposition: {
+        type: String,
+        enum: ['none', 'restored', 'wasted'],
+        default: 'none'
+      }
     }
   ],
 
@@ -135,6 +150,15 @@ const orderSchema = new mongoose.Schema({
     refundAmount: { type: Number },
     refundStatus: { type: String },
     errorDescription: { type: String }
+  },
+
+  cancellationAudit: {
+    cancelledBy: { type: String, trim: true },
+    cancelledById: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+    cancelledAt: { type: Date },
+    reason: { type: String, trim: true },
+    restoredItemsCount: { type: Number, default: 0 },
+    wastedCost: { type: Number, default: 0 }
   },
 
   createdAt: { type: Date, default: Date.now }

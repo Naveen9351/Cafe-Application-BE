@@ -6,7 +6,7 @@ const MenuItem = require('../models/MenuItem');
 const Tenant = require('../models/Tenant');
 const Customer = require('../models/Customer');
 const auth = require('../middleware/auth');
-const deductStockForOrder = require('../utils/stockDeductor');
+const { deductOrderInventoryIfNeeded } = require('../utils/inventoryEngine');
 const { generateMeaningfulOrderNumber } = require('../utils/orderNumberGenerator');
 const {
   getRazorpayInstance,
@@ -611,8 +611,10 @@ router.post('/verify', async (req, res) => {
       }
     }
 
-    // 5. Deduct inventory stock asynchronously
-    setImmediate(() => deductStockForOrder(order));
+    // 5. Deduct inventory stock idempotently (only items not already deducted)
+    await deductOrderInventoryIfNeeded(order, { actorName: 'Razorpay Verified' }).catch(err =>
+      console.warn('Inventory deduction on payment verify failed:', err.message)
+    );
 
     // 6. Emit real-time updates to KDS, POS & Waiter terminals
     emitTenantEvent(order.tenantId, 'newOrder', order);
