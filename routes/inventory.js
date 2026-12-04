@@ -463,7 +463,7 @@ router.put('/:id', auth, checkRole(['admin', 'manager']), async (req, res) => {
 
     const allowed = [
       'itemName', 'category', 'purchaseUnit', 'conversionFactor', 'threshold',
-      'maxCapacity', 'auto86Enabled', 'defaultShelfLifeHours', 'defaultSupplierId', 'isSemiFinished'
+      'maxCapacity', 'avgCostPerBaseUnit', 'auto86Enabled', 'defaultShelfLifeHours', 'defaultSupplierId', 'isSemiFinished'
     ];
     const updates = {};
     for (const key of allowed) {

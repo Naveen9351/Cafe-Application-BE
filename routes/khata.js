@@ -441,6 +441,40 @@ router.post('/suppliers', auth, checkRole(['admin', 'manager']), async (req, res
 });
 
 /**
+ * @route   PUT /api/khata/suppliers/:id
+ * @desc    Update supplier profile details (name, phone, category, gstin, address)
+ */
+router.put('/suppliers/:id', auth, checkRole(['admin', 'manager']), async (req, res) => {
+    try {
+        const tenantId = await getTenantId(req);
+        if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+            return res.status(400).json({ success: false, error: 'Invalid supplier ID' });
+        }
+        const { name, phone, category, gstin, address } = req.body;
+        if (!name || !String(name).trim() || !phone || !String(phone).trim()) {
+            return res.status(400).json({ success: false, error: 'Supplier name and phone are required' });
+        }
+        const supplier = await Supplier.findOneAndUpdate(
+            { _id: req.params.id, tenantId },
+            {
+                $set: {
+                    name: String(name).trim(),
+                    phone: String(phone).trim(),
+                    category: category ? String(category).trim() : 'General Supplies',
+                    gstin: gstin !== undefined ? String(gstin).trim() : '',
+                    address: address !== undefined ? String(address).trim() : ''
+                }
+            },
+            { new: true }
+        );
+        if (!supplier) return res.status(404).json({ success: false, error: 'Supplier not found' });
+        res.json({ success: true, supplier });
+    } catch (err) {
+        res.status(500).json({ success: false, error: err.message });
+    }
+});
+
+/**
  * @route   GET /api/khata/suppliers/:id/bills
  * @desc    List purchase invoices & payment settlements for a supplier
  */
