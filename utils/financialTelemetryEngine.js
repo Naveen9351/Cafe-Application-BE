@@ -27,19 +27,30 @@ function isOrderActive(order) {
 
 function getOrderEffectiveAmount(order) {
   if (!order) return 0;
+  const discount = Number(order.discountAmount) || 0;
+  const rawBase =
+    (typeof order.finalAmount === 'number' && !isNaN(order.finalAmount)) ? order.finalAmount :
+    (typeof order.total === 'number' && !isNaN(order.total)) ? order.total :
+    (typeof order.totalAmount === 'number' && !isNaN(order.totalAmount)) ? order.totalAmount :
+    (typeof order.subTotal === 'number' && !isNaN(order.subTotal)) ? order.subTotal : 0;
+
+  if (discount > 0) {
+    const expectedAfterDiscount = Math.max(0, rawBase - discount);
+    if (
+      typeof order.settledAmount === 'number' &&
+      !isNaN(order.settledAmount) &&
+      order.settledAmount >= 0 &&
+      order.settledAmount <= expectedAfterDiscount + 1
+    ) {
+      return order.settledAmount;
+    }
+    return expectedAfterDiscount;
+  }
+
   if (typeof order.settledAmount === 'number' && !isNaN(order.settledAmount) && order.settledAmount > 0) {
     return order.settledAmount;
   }
-  if (typeof order.finalAmount === 'number' && !isNaN(order.finalAmount)) {
-    return order.finalAmount;
-  }
-  if (typeof order.total === 'number' && !isNaN(order.total)) {
-    return order.total;
-  }
-  if (typeof order.totalAmount === 'number' && !isNaN(order.totalAmount)) {
-    return order.totalAmount;
-  }
-  return 0;
+  return rawBase;
 }
 
 function computeFinancialTelemetry(orders = [], settings = {}) {
@@ -69,15 +80,20 @@ function computeFinancialTelemetry(orders = [], settings = {}) {
   const activePipelineSales = activeOrders.reduce((sum, o) => sum + getOrderEffectiveAmount(o), 0);
   const cancelledLossValue = cancelledOrders.reduce((sum, o) => sum + getOrderEffectiveAmount(o), 0);
 
-  const rawRate = settings?.gstRate ?? settings?.taxRate;
-  const gstRate = (rawRate !== undefined && rawRate !== null) ? Number(rawRate) : 5;
-  const isTaxEnabled = settings?.enableTax !== false && settings?.gstEnabled !== false && gstRate > 0;
+  const actualOrderTax = completedOrders.reduce((sum, o) => sum + Math.max(0, Number(o.taxAmount) || 0), 0);
+  const rawRate = settings?.gstRate ?? settings?.taxRate ?? settings?.taxPercentage;
+  const explicitTaxEnabled = settings?.enableTax === true || settings?.gstEnabled === true || settings?.enableGst === true;
+  const gstRate = (rawRate !== undefined && rawRate !== null) ? Number(rawRate) : 0;
+  const isTaxEnabled = actualOrderTax > 0 || (explicitTaxEnabled && gstRate > 0);
   const isInclusive = settings?.taxType === 'exclusive' ? false : true;
 
   let taxAmount = 0;
   let netSales = grossSales;
 
-  if (isTaxEnabled && grossSales > 0) {
+  if (actualOrderTax > 0) {
+    taxAmount = Math.round(actualOrderTax);
+    netSales = Math.max(0, grossSales - taxAmount);
+  } else if (isTaxEnabled && grossSales > 0 && gstRate > 0) {
     if (isInclusive) {
       taxAmount = Math.round(grossSales * (gstRate / (100 + gstRate)));
       netSales = grossSales - taxAmount;

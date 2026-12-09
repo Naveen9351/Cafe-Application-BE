@@ -62,9 +62,13 @@ const formatOrderReceipt = (order, tenant) => {
     order.total ||
     0
   );
-  const tax = Number(order.taxAmount || 0);
-  const discount = Number(order.discountAmount || 0);
-  const total = Number(order.totalAmount || order.finalAmount || order.total || (subtotal + tax - discount));
+  const tax = Math.max(0, Number(order.taxAmount || 0));
+  const discount = Math.max(0, Number(order.discountAmount || 0));
+  const expectedNet = Math.max(0, subtotal + tax - discount);
+  const settledAmt = (typeof order.settledAmount === 'number' && !isNaN(order.settledAmount)) ? order.settledAmount : null;
+  const total = (settledAmt !== null && settledAmt > 0 && (discount === 0 || settledAmt <= expectedNet + 1))
+    ? settledAmt
+    : expectedNet;
   const payMethod = (order.paymentMethod || 'Cash').toUpperCase();
   const payStatus = (order.paymentStatus || 'Paid').toUpperCase();
 

@@ -80,6 +80,17 @@ const tenantSchema = new mongoose.Schema({
     upiId: { type: String, trim: true }, // Cafe Owner's direct UPI ID (e.g. cafe@okaxis, 9351862675@paytm)
     upiPayeeName: { type: String, trim: true }, // Display name for UPI (e.g. Cafee Delight)
     enableDirectUpi: { type: Boolean, default: true }, // Instant Direct UPI Payments
+    operatingHours: {
+      type: [
+        {
+          day: { type: String, trim: true },
+          enabled: { type: Boolean, default: true },
+          open: { type: String, trim: true },
+          close: { type: String, trim: true }
+        }
+      ],
+      default: undefined
+    },
     categories: {
       type: [{ name: String, id: String, icon: String }],
       default: [

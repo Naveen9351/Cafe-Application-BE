@@ -12,6 +12,7 @@ const MenuItem = require('../models/MenuItem');
 const Tenant = require('../models/Tenant');
 const { resolveFoodImage } = require('../utils/foodImageResolver');
 const { computeTenantMenuAvailability } = require('../utils/availabilityEngine');
+const { evaluateOperatingStatus } = require('../utils/operatingHours');
 
 // Configure Cloudinary
 try {
@@ -109,9 +110,9 @@ router.get('/', async (req, res) => {
     // Open Menu (cigarettes, off-menu counter items) is strictly hidden from customer QR code menu!
     // Night Menu is visible to customers based on shift/timing!
     if (includePosOnly !== 'true') {
-      // Validate Tenant Subscription for Customer QR Menu
+      // Validate Tenant Subscription & Operating Hours for Customer QR Menu
       if (tenantId && mongoose.Types.ObjectId.isValid(tenantId)) {
-        const tenant = await Tenant.findById(tenantId).select('subscription status').lean();
+        const tenant = await Tenant.findById(tenantId).select('subscription status settings.operatingHours').lean();
         if (tenant) {
           const isSubActive = tenant.subscription && tenant.subscription.isActive !== false;
           const isExpired = tenant.subscription && tenant.subscription.endDate && new Date() > new Date(tenant.subscription.endDate);
@@ -121,6 +122,16 @@ router.get('/', async (req, res) => {
             return res.status(403).json({
               error: 'QR ordering service for this restaurant is temporarily paused. Please contact the staff at the counter.',
               isServicePaused: true
+            });
+          }
+
+          const opStatus = evaluateOperatingStatus(tenant.settings?.operatingHours);
+          if (opStatus.isClosed) {
+            return res.status(403).json({
+              error: opStatus.message,
+              isServicePaused: true,
+              isCafeClosed: true,
+              operatingStatus: opStatus
             });
           }
         }

@@ -21,57 +21,127 @@ const Table = require('../models/Table');
 const Tenant = require('../models/Tenant');
 const { generateMeaningfulOrderNumber } = require('../utils/orderNumberGenerator');
 const { computeFinancialTelemetry } = require('../utils/financialTelemetryEngine');
+const { evaluateOperatingStatus } = require('../utils/operatingHours');
 
-// Helper to calculate date boundaries
+// Helper to calculate IST (Asia/Kolkata, UTC+05:30) date boundaries
+const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
+
+const getIstParts = (date = new Date()) => {
+  const ist = new Date(date.getTime() + IST_OFFSET_MS);
+  return {
+    year: ist.getUTCFullYear(),
+    month: ist.getUTCMonth(),
+    day: ist.getUTCDate(),
+    dayOfWeek: ist.getUTCDay()
+  };
+};
+
+const istDayStartUtc = (year, month, day) =>
+  new Date(Date.UTC(year, month, day, 0, 0, 0, 0) - IST_OFFSET_MS);
+
+const istDayEndUtc = (year, month, day) =>
+  new Date(Date.UTC(year, month, day, 23, 59, 59, 999) - IST_OFFSET_MS);
+
+const parseIstDateBoundary = (dateStr, isEnd = false) => {
+  if (!dateStr) return null;
+  const match = String(dateStr).trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (match) {
+    const [, y, m, d] = match.map(Number);
+    return isEnd ? istDayEndUtc(y, m - 1, d) : istDayStartUtc(y, m - 1, d);
+  }
+  const parsed = new Date(dateStr);
+  if (isNaN(parsed.getTime())) return null;
+  const p = getIstParts(parsed);
+  return isEnd ? istDayEndUtc(p.year, p.month, p.day) : istDayStartUtc(p.year, p.month, p.day);
+};
+
+// MongoDB aggregation expression matching financialTelemetryEngine.getOrderEffectiveAmount
+const EFFECTIVE_ORDER_AMOUNT_EXPR = {
+  $let: {
+    vars: {
+      baseTotal: {
+        $ifNull: [
+          '$finalAmount',
+          { $ifNull: ['$total', { $ifNull: ['$totalAmount', { $ifNull: ['$subTotal', 0] }] }] }
+        ]
+      },
+      discount: { $ifNull: ['$discountAmount', 0] }
+    },
+    in: {
+      $cond: [
+        { $gt: ['$$discount', 0] },
+        {
+          $let: {
+            vars: {
+              afterDisc: { $max: [0, { $subtract: ['$$baseTotal', '$$discount'] }] }
+            },
+            in: {
+              $cond: [
+                {
+                  $and: [
+                    { $ne: ['$settledAmount', null] },
+                    { $gte: ['$settledAmount', 0] },
+                    { $lte: ['$settledAmount', { $add: ['$$afterDisc', 1] }] }
+                  ]
+                },
+                '$settledAmount',
+                '$$afterDisc'
+              ]
+            }
+          }
+        },
+        {
+          $cond: [
+            {
+              $and: [
+                { $ne: ['$settledAmount', null] },
+                { $gt: ['$settledAmount', 0] }
+              ]
+            },
+            '$settledAmount',
+            '$$baseTotal'
+          ]
+        }
+      ]
+    }
+  }
+};
+
 const getDateRangeFilter = (range, startDate, endDate) => {
   const now = new Date();
+  const { year, month, day, dayOfWeek } = getIstParts(now);
   let start = null;
   let end = null;
 
   if (range === 'today') {
-    start = new Date(now);
-    start.setHours(0, 0, 0, 0);
-    end = new Date(now);
-    end.setHours(23, 59, 59, 999);
+    start = istDayStartUtc(year, month, day);
+    end = istDayEndUtc(year, month, day);
   } else if (range === 'yesterday') {
-    start = new Date(now);
-    start.setDate(now.getDate() - 1);
-    start.setHours(0, 0, 0, 0);
-    end = new Date(now);
-    end.setDate(now.getDate() - 1);
-    end.setHours(23, 59, 59, 999);
+    start = istDayStartUtc(year, month, day - 1);
+    end = istDayEndUtc(year, month, day - 1);
   } else if (range === 'this_week') {
-    const day = now.getDay();
-    const diff = now.getDate() - day + (day === 0 ? -6 : 1); // Monday start
-    start = new Date(now);
-    start.setDate(diff);
-    start.setHours(0, 0, 0, 0);
-    end = new Date(now);
-    end.setHours(23, 59, 59, 999);
-  } else if (range === 'last_7_days') {
-    start = new Date(now);
-    start.setDate(now.getDate() - 6);
-    start.setHours(0, 0, 0, 0);
-    end = new Date(now);
-    end.setHours(23, 59, 59, 999);
+    const diff = day - dayOfWeek + (dayOfWeek === 0 ? -6 : 1); // Monday start in IST
+    start = istDayStartUtc(year, month, diff);
+    end = istDayEndUtc(year, month, day);
+  } else if (range === 'last_7_days' || range === '7d') {
+    start = istDayStartUtc(year, month, day - 6);
+    end = istDayEndUtc(year, month, day);
+  } else if (range === '30d') {
+    start = istDayStartUtc(year, month, day - 29);
+    end = istDayEndUtc(year, month, day);
   } else if (range === 'this_month') {
-    start = new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0, 0);
-    end = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59, 999);
+    start = istDayStartUtc(year, month, 1);
+    end = istDayEndUtc(year, month + 1, 0);
   } else if (range === 'custom' || startDate || endDate) {
     if (startDate && endDate) {
-      start = new Date(startDate);
-      start.setHours(0, 0, 0, 0);
-      end = new Date(endDate);
-      end.setHours(23, 59, 59, 999);
+      start = parseIstDateBoundary(startDate, false);
+      end = parseIstDateBoundary(endDate, true);
     } else if (startDate) {
-      start = new Date(startDate);
-      start.setHours(0, 0, 0, 0);
-      end = new Date(startDate);
-      end.setHours(23, 59, 59, 999);
+      start = parseIstDateBoundary(startDate, false);
+      end = parseIstDateBoundary(startDate, true);
     } else if (endDate) {
       start = new Date('2020-01-01T00:00:00.000Z');
-      end = new Date(endDate);
-      end.setHours(23, 59, 59, 999);
+      end = parseIstDateBoundary(endDate, true);
     }
   }
 
@@ -120,6 +190,19 @@ router.post(
           error: 'QR ordering service for this restaurant is temporarily paused. Please contact the staff at the counter.',
           isServicePaused: true
         });
+      }
+
+      // Block public customer QR orders when cafe is marked Closed for Business / outside operating hours
+      if (!req.header('x-auth-token')) {
+        const opStatus = evaluateOperatingStatus(tenant.settings?.operatingHours);
+        if (opStatus.isClosed) {
+          return res.status(403).json({
+            error: opStatus.message,
+            isServicePaused: true,
+            isCafeClosed: true,
+            operatingStatus: opStatus
+          });
+        }
       }
 
       // Monthly Reset Logic
@@ -439,6 +522,11 @@ router.post(
         resolvedRound = 1;
       }
 
+      const incomingDiscount = Math.max(0, Number(req.body.discountAmount) || 0);
+      const resolvedSettledAmount = req.body.settledAmount !== undefined && req.body.settledAmount !== null
+        ? Number(req.body.settledAmount)
+        : (calculatedPaymentStatus === 'paid' ? Math.max(0, total - incomingDiscount) : undefined);
+
       const newOrder = new Order({
         tenantId,
         orderNumber: uniqueOrderNumber,
@@ -450,10 +538,19 @@ router.post(
         subTotal,
         taxAmount,
         total,
-        paidAmount: initialPaidAmount,
-        settledAmount: req.body.settledAmount !== undefined ? Number(req.body.settledAmount) : (calculatedPaymentStatus === 'paid' ? total : undefined),
-        // Payment method is ONLY set once the order is actually paid! If payment is pending (unpaid / KOT), paymentMethod remains null.
-        paymentMethod: calculatedPaymentStatus === 'paid' ? (normalizedPaymentMethod || 'Cash') : null,
+        discountAmount: incomingDiscount,
+        discountReason: req.body.discountReason || '',
+        paidAmount: resolvedSettledAmount !== undefined ? resolvedSettledAmount : initialPaidAmount,
+        settledAmount: resolvedSettledAmount,
+        // Preserve payment method for paid, partial, and khata orders; remain null only for unpaid non-khata KOTs
+        paymentMethod: (
+          calculatedPaymentStatus === 'paid' ||
+          calculatedPaymentStatus === 'partial' ||
+          calculatedPaymentStatus === 'khata' ||
+          (normalizedPaymentMethod && normalizedPaymentMethod.toLowerCase().includes('khata'))
+        )
+          ? (normalizedPaymentMethod || 'Cash')
+          : null,
         orderType: req.body.orderType || (tableNumber === 'Takeaway' || tableNumber === 'Counter' ? 'takeaway' : 'dine_in'),
         customerDetails: customerDetails || {},
         notes: req.body.notes || req.body.specialInstructions || '',
@@ -916,19 +1013,18 @@ router.get('/', auth, async (req, res) => {
         }
       });
 
-      // Compute database aggregate summary stats for tenant (independent of current pagination page)
-      let tenantMatch = {};
+      // Build aggregation-safe match matching ALL active query filters
+      const statsMatch = { ...query };
+      delete statsMatch.tenantId;
       if (tenantId) {
         try {
           const objId = new mongoose.Types.ObjectId(tenantId);
-          tenantMatch = {
-            $or: [
-              { tenantId: objId },
-              { tenantId: String(tenantId) }
-            ]
-          };
+          statsMatch.$and = [
+            ...(Array.isArray(statsMatch.$and) ? statsMatch.$and : []),
+            { $or: [{ tenantId: objId }, { tenantId: String(tenantId) }] }
+          ];
         } catch (e) {
-          tenantMatch = { tenantId };
+          statsMatch.tenantId = tenantId;
         }
       }
 
@@ -943,11 +1039,6 @@ router.get('/', auth, async (req, res) => {
             ]
           }
         ]
-      };
-
-      const statsMatch = {
-        ...tenantMatch,
-        ...(dateFilter.createdAt ? { createdAt: dateFilter.createdAt } : {})
       };
 
       const statsAgg = await Order.aggregate([
@@ -977,7 +1068,7 @@ router.get('/', auth, async (req, res) => {
               $sum: {
                 $cond: [
                   isPaidCond,
-                  { $ifNull: ['$settledAmount', { $ifNull: ['$total', { $ifNull: ['$totalAmount', { $ifNull: ['$finalAmount', 0] }] }] }] },
+                  EFFECTIVE_ORDER_AMOUNT_EXPR,
                   0
                 ]
               }
@@ -1127,11 +1218,9 @@ router.get('/analytics', auth, async (req, res) => {
       },
       {
         $group: {
-          _id: { $dateToString: { format: "%Y-%m-%d", date: "$createdAt" } },
+          _id: { $dateToString: { format: "%Y-%m-%d", date: "$createdAt", timezone: "Asia/Kolkata" } },
           dailyTotal: {
-            $sum: {
-              $ifNull: ['$settledAmount', { $ifNull: ['$finalAmount', { $ifNull: ['$total', 0] }] }]
-            }
+            $sum: EFFECTIVE_ORDER_AMOUNT_EXPR
           },
           count: { $sum: 1 }
         }
@@ -1189,31 +1278,9 @@ router.get('/item-summary', auth, async (req, res) => {
 
     const tenantObjId = new mongoose.Types.ObjectId(tenantId);
 
-    // Build flexible date filter supporting today, yesterday, 7d, 30d, this_month, custom, all
-    const now = new Date();
-    let createdAtFilter = null;
-    if (range === 'today') {
-      const s = new Date(now); s.setHours(0, 0, 0, 0);
-      const e = new Date(now); e.setHours(23, 59, 59, 999);
-      createdAtFilter = { $gte: s, $lte: e };
-    } else if (range === 'yesterday') {
-      const s = new Date(now); s.setDate(now.getDate() - 1); s.setHours(0, 0, 0, 0);
-      const e = new Date(now); e.setDate(now.getDate() - 1); e.setHours(23, 59, 59, 999);
-      createdAtFilter = { $gte: s, $lte: e };
-    } else if (range === '7d') {
-      const s = new Date(now); s.setDate(now.getDate() - 7); s.setHours(0, 0, 0, 0);
-      createdAtFilter = { $gte: s, $lte: now };
-    } else if (range === '30d') {
-      const s = new Date(now); s.setDate(now.getDate() - 30); s.setHours(0, 0, 0, 0);
-      createdAtFilter = { $gte: s, $lte: now };
-    } else if (range === 'this_month') {
-      const s = new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0, 0);
-      createdAtFilter = { $gte: s, $lte: now };
-    } else if (range === 'custom' && (startDate || endDate)) {
-      const s = startDate ? new Date(`${startDate}T00:00:00`) : new Date('2020-01-01T00:00:00');
-      const e = endDate ? new Date(`${endDate}T23:59:59.999`) : new Date();
-      createdAtFilter = { $gte: s, $lte: e };
-    }
+    // Build flexible IST date filter supporting today, yesterday, 7d, 30d, this_month, custom, all
+    const itemDateFilter = (range && range !== 'all') ? getDateRangeFilter(range, startDate, endDate) : {};
+    const createdAtFilter = itemDateFilter.createdAt || null;
 
     const statusMatch = statusScope === 'all'
       ? { $nin: ['cancelled'] }
@@ -1236,12 +1303,7 @@ router.get('/item-summary', auth, async (req, res) => {
           _id: null,
           totalBills: { $sum: 1 },
           totalRevenue: {
-            $sum: {
-              $ifNull: [
-                '$settledAmount',
-                { $ifNull: ['$finalAmount', { $ifNull: ['$total', 0] }] }
-              ]
-            }
+            $sum: EFFECTIVE_ORDER_AMOUNT_EXPR
           }
         }
       }
@@ -1848,19 +1910,17 @@ router.put('/table/:tableNumber/settle', auth, async (req, res) => {
         ord.paymentStatus = 'paid';
       }
 
-      // Mark all items as paid and served
+      // Mark all items served; only mark items paid when order paymentStatus is 'paid'
       ord.items.forEach(it => {
-        it.isPaid = true;
-        if (!it.paidAt) it.paidAt = new Date();
+        it.isPaid = ord.paymentStatus === 'paid';
+        if (it.isPaid && !it.paidAt) it.paidAt = new Date();
         if (!it.itemPaymentMethod) {
           it.itemPaymentMethod = ord.paymentMethod || normPaymentMethod || 'Cash';
         }
         if (it.itemStatus !== 'served') it.itemStatus = 'served';
       });
-      ord.paidAmount = ord.total;
-
-      // Store actual settled amount separately from original total
-      if (actualSettledAmt !== null) {
+      // Store actual settled amount separately from original total without wiping prior discount settlements
+      if (actualSettledAmt !== null && !(isAlreadyPaid && shouldFreeTable && req.body.discountAmount === undefined && (Number(ord.discountAmount) || 0) > 0)) {
         if (activeOrders.length === 1) {
           ord.settledAmount = actualSettledAmt;
           ord.paidAmount = actualSettledAmt;
@@ -1871,9 +1931,11 @@ router.put('/table/:tableNumber/settle', auth, async (req, res) => {
           ord.paidAmount = ord.settledAmount;
         }
 
+        const isKhataOrder = String(ord.paymentMethod || normPaymentMethod || '').toLowerCase().includes('khata') ||
+          ['pending', 'partial', 'khata'].includes(String(ord.paymentStatus || '').toLowerCase());
         const discount = req.body.discountAmount !== undefined
           ? Number(req.body.discountAmount)
-          : (actualSettledAmt < totalOriginalSum ? (totalOriginalSum - actualSettledAmt) : 0);
+          : (!isKhataOrder && actualSettledAmt < totalOriginalSum ? (totalOriginalSum - actualSettledAmt) : 0);
 
         if (discount > 0) {
           if (activeOrders.length === 1) {
@@ -1884,9 +1946,17 @@ router.put('/table/:tableNumber/settle', auth, async (req, res) => {
           }
           ord.discountReason = req.body.discountReason || 'Settlement Concession / Round Off';
         }
+      } else if (!isAlreadyPaid && (ord.settledAmount === undefined || ord.settledAmount === null)) {
+        const expectedAfterDiscount = Math.max(0, (Number(ord.total) || 0) - (Number(ord.discountAmount) || 0));
+        ord.settledAmount = expectedAfterDiscount;
+        ord.paidAmount = expectedAfterDiscount;
       } else {
-        ord.settledAmount = ord.total;
-        ord.paidAmount = ord.total;
+        // Preserve already-settled discounted amount when clearing the table
+        const existingNet = Math.max(0, (Number(ord.total) || 0) - (Number(ord.discountAmount) || 0));
+        if (typeof ord.settledAmount !== 'number' || isNaN(ord.settledAmount) || ((Number(ord.discountAmount) || 0) > 0 && ord.settledAmount > existingNet + 1)) {
+          ord.settledAmount = existingNet;
+        }
+        ord.paidAmount = ord.settledAmount;
       }
 
       await ord.save();
@@ -1914,6 +1984,8 @@ router.put('/table/:tableNumber/settle', auth, async (req, res) => {
       let combinedTax = Number(primaryOrder.taxAmount) || 0;
       let combinedDiscount = Number(primaryOrder.discountAmount) || 0;
 
+      let combinedSettled = Number(primaryOrder.settledAmount ?? Math.max(0, (Number(primaryOrder.total) || 0) - (Number(primaryOrder.discountAmount) || 0)));
+
       // Collect all items across all rounds
       const rawAllItems = [...(primaryOrder.items || [])];
 
@@ -1923,6 +1995,7 @@ router.put('/table/:tableNumber/settle', auth, async (req, res) => {
         combinedTotal += (Number(childOrd.total) || 0);
         combinedTax += (Number(childOrd.taxAmount) || 0);
         combinedDiscount += (Number(childOrd.discountAmount) || 0);
+        combinedSettled += Number(childOrd.settledAmount ?? Math.max(0, (Number(childOrd.total) || 0) - (Number(childOrd.discountAmount) || 0)));
 
         (childOrd.items || []).forEach(it => {
           rawAllItems.push(it);
@@ -1965,14 +2038,17 @@ router.put('/table/:tableNumber/settle', auth, async (req, res) => {
       primaryOrder.total = Math.round(combinedTotal * 100) / 100;
       primaryOrder.taxAmount = Math.round(combinedTax * 100) / 100;
       primaryOrder.discountAmount = combinedDiscount;
-      primaryOrder.paidAmount = actualSettledAmt !== null ? actualSettledAmt : primaryOrder.total;
+      const expectedCombinedNet = Math.max(0, primaryOrder.total - combinedDiscount);
+      primaryOrder.paidAmount = (actualSettledAmt !== null && !(combinedDiscount > 0 && req.body.discountAmount === undefined && actualSettledAmt > expectedCombinedNet + 1))
+        ? actualSettledAmt
+        : (combinedDiscount > 0 ? Math.min(combinedSettled, expectedCombinedNet) : combinedSettled);
       primaryOrder.settledAmount = primaryOrder.paidAmount;
       primaryOrder.status = 'completed';
       primaryOrder.paymentStatus = paymentStatus || 'paid';
       if (!primaryOrder.paymentMethod) primaryOrder.paymentMethod = normPaymentMethod || 'Cash';
 
       primaryOrder.items.forEach(it => {
-        it.isPaid = true;
+        it.isPaid = primaryOrder.paymentStatus === 'paid';
         it.itemStatus = 'served';
       });
 

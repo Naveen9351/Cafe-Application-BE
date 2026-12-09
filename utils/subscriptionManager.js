@@ -219,7 +219,8 @@ function getNormalizedSubscriptionHistory(tenant) {
         });
     }
 
-    return normalized.filter(Boolean);
+    // Return newest / last plan at the top
+    return normalized.filter(Boolean).reverse();
 }
 
 /**

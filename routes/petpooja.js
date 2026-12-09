@@ -228,10 +228,26 @@ router.post('/wastage', auth, checkRole(['admin']), async (req, res) => {
 // 5. CRM & LOYALTY
 // ==========================================
 
+const { getOrderEffectiveAmount } = require('../utils/financialTelemetryEngine');
+
+const normalizePhone10 = (raw) => {
+  const digits = String(raw || '').replace(/[^0-9]/g, '');
+  if (!digits) return '';
+  return digits.length >= 10 ? digits.slice(-10) : digits;
+};
+
 // Get customer by phone number
 router.get('/customers/:phone', auth, async (req, res) => {
   try {
-    const customer = await Customer.findOne({ tenantId: req.tenantId, phone: req.params.phone });
+    const clean10 = normalizePhone10(req.params.phone);
+    const tenantId = req.tenantId || req.user?.tenantId || req.headers['x-tenant-id'];
+    const customer = await Customer.findOne({
+      tenantId,
+      $or: [
+        { phone: req.params.phone },
+        ...(clean10 ? [{ phone: clean10 }, { phone: { $regex: new RegExp(`${clean10}$`) } }] : [])
+      ]
+    });
     if (!customer) return res.status(404).json({ error: 'Customer not found' });
     res.json(customer);
   } catch (err) {
@@ -242,21 +258,71 @@ router.get('/customers/:phone', auth, async (req, res) => {
 // Add or update customer
 router.post('/customers', auth, async (req, res) => {
   try {
-    const { name, phone, email } = req.body;
-    let customer = await Customer.findOne({ tenantId: req.tenantId, phone });
+    const tenantId = req.tenantId || req.user?.tenantId || req.headers['x-tenant-id'];
+    const { name, phone, email, isPhoneVerified, notes } = req.body;
+    const normalizedPhone = normalizePhone10(phone);
+    if (!normalizedPhone || normalizedPhone.length < 10) {
+      return res.status(400).json({ error: 'Valid 10-digit mobile number is required' });
+    }
+
+    let customer = await Customer.findOne({
+      tenantId,
+      $or: [
+        { phone: normalizedPhone },
+        { phone: { $regex: new RegExp(`${normalizedPhone}$`) } }
+      ]
+    });
+
     if (customer) {
-      if (name) customer.name = name;
-      if (email) customer.email = email;
+      if (name && String(name).trim()) customer.name = String(name).trim();
+      if (email !== undefined) customer.email = String(email || '').trim();
+      if (isPhoneVerified !== undefined) customer.isPhoneVerified = Boolean(isPhoneVerified) || customer.isPhoneVerified;
+      if (notes !== undefined) customer.notes = String(notes || '').trim();
+      customer.phone = normalizedPhone;
       await customer.save();
     } else {
       customer = new Customer({
-        tenantId: req.tenantId,
-        name,
-        phone,
-        email
+        tenantId,
+        name: String(name || 'Guest').trim(),
+        phone: normalizedPhone,
+        email: email ? String(email).trim() : '',
+        isPhoneVerified: Boolean(isPhoneVerified),
+        notes: notes ? String(notes).trim() : ''
       });
       await customer.save();
     }
+    res.json(customer);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Update existing customer (verification status, notes, name, email)
+router.put('/customers/:id', auth, async (req, res) => {
+  try {
+    const tenantId = req.tenantId || req.user?.tenantId || req.headers['x-tenant-id'];
+    const { id } = req.params;
+    const { name, email, isPhoneVerified, notes, phone } = req.body;
+
+    const filter = mongoose.Types.ObjectId.isValid(id)
+      ? { _id: id, ...(tenantId ? { tenantId } : {}) }
+      : { phone: normalizePhone10(id) || id, ...(tenantId ? { tenantId } : {}) };
+
+    const customer = await Customer.findOne(filter);
+    if (!customer) {
+      return res.status(404).json({ error: 'Customer not found' });
+    }
+
+    if (name !== undefined && String(name).trim()) customer.name = String(name).trim();
+    if (email !== undefined) customer.email = String(email || '').trim();
+    if (isPhoneVerified !== undefined) customer.isPhoneVerified = Boolean(isPhoneVerified);
+    if (notes !== undefined) customer.notes = String(notes || '').trim();
+    if (phone !== undefined) {
+      const normP = normalizePhone10(phone);
+      if (normP && normP.length >= 10) customer.phone = normP;
+    }
+
+    await customer.save();
     res.json(customer);
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -274,10 +340,10 @@ router.get('/customers', auth, async (req, res) => {
     // Fetch tenant's orders to link order history and backfill if necessary
     const orders = await Order.find(query).sort({ createdAt: -1 });
 
-    // Map customer phones to their orders
+    // Map customer phones (normalized last 10 digits) to their orders
     const ordersByPhone = {};
     orders.forEach(ord => {
-      const p = ord.customerDetails?.phone ? String(ord.customerDetails.phone).replace(/[^0-9]/g, '') : null;
+      const p = ord.customerDetails?.phone ? normalizePhone10(ord.customerDetails.phone) : '';
       if (p) {
         if (!ordersByPhone[p]) ordersByPhone[p] = [];
         ordersByPhone[p].push(ord);
@@ -286,9 +352,9 @@ router.get('/customers', auth, async (req, res) => {
 
     // Backfill any customers from orders who may not be in the Customer collection yet
     for (const [phone, phoneOrders] of Object.entries(ordersByPhone)) {
-      let cust = customers.find(c => c.phone === phone);
+      let cust = customers.find(c => normalizePhone10(c.phone) === phone);
       const validPhoneOrders = phoneOrders.filter(o => o.status !== 'cancelled');
-      const totalSpent = validPhoneOrders.reduce((sum, o) => sum + (Number(o.settledAmount || o.total) || 0), 0);
+      const totalSpent = validPhoneOrders.reduce((sum, o) => sum + getOrderEffectiveAmount(o), 0);
       const visitCount = validPhoneOrders.length;
 
       if (!cust) {
@@ -313,14 +379,14 @@ router.get('/customers', auth, async (req, res) => {
     // Build enriched customer objects (strictly excluding cancelled orders from visits and lifetime spend)
     const enriched = customers.map(cust => {
       const custObj = cust.toObject ? cust.toObject() : cust;
-      const phoneClean = String(cust.phone || '').replace(/[^0-9]/g, '');
+      const phoneClean = normalizePhone10(cust.phone);
       const custOrders = ordersByPhone[phoneClean] || [];
       const validOrders = custOrders.filter(o => o.status !== 'cancelled');
 
       // Lifetime spend and visits must strictly exclude cancelled orders
       const totalVisits = custOrders.length > 0 ? validOrders.length : (cust.visitCount || 0);
-      const lifetimeSpend = custOrders.length > 0 
-        ? validOrders.reduce((sum, o) => sum + (Number(o.settledAmount || o.total) || 0), 0)
+      const lifetimeSpend = custOrders.length > 0
+        ? validOrders.reduce((sum, o) => sum + getOrderEffectiveAmount(o), 0)
         : (cust.totalSpent || 0);
       const aov = totalVisits > 0 ? Math.round(lifetimeSpend / totalVisits) : 0;
 
@@ -358,7 +424,8 @@ router.get('/customers', auth, async (req, res) => {
           subTotal: o.subTotal,
           taxAmount: o.taxAmount,
           total: o.total,
-          settledAmount: o.settledAmount || o.total,
+          discountAmount: o.discountAmount || 0,
+          settledAmount: getOrderEffectiveAmount(o),
           paymentMethod: o.paymentMethod || 'UPI',
           paymentStatus: o.paymentStatus,
           status: o.status,
