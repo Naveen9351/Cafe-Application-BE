@@ -255,7 +255,12 @@ router.put('/:id', auth, async (req, res) => {
         }
         
         if (!tenant.settings) tenant.settings = {};
-        if (operatingHours) tenant.settings.operatingHours = operatingHours;
+        const nextOperatingHours = Array.isArray(operatingHours)
+            ? operatingHours
+            : (Array.isArray(req.body.settings?.operatingHours) ? req.body.settings.operatingHours : null);
+        if (nextOperatingHours) {
+            tenant.settings.operatingHours = nextOperatingHours;
+        }
         if (accentColor) tenant.settings.theme = accentColor;
         if (enableGst !== undefined) tenant.settings.enableGst = enableGst;
         if (enableGratuity !== undefined) tenant.settings.enableGratuity = enableGratuity;

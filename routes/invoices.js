@@ -155,10 +155,18 @@ router.post('/generate', auth, async (req, res) => {
     });
 
     const subTotal = items.reduce((sum, it) => sum + it.total, 0);
-    const taxRate = tenant?.settings?.taxPercentage ?? 5;
-    const taxAmount = Math.round(subTotal * (taxRate / 100));
-    const discount = Number(order.discountAmount || 0);
-    const totalAmount = Math.max(0, subTotal + taxAmount - discount);
+    const hasExplicitTax = order.taxAmount !== undefined && order.taxAmount !== null;
+    const isTaxEnabled = tenant?.settings?.enableTax === true || tenant?.settings?.gstEnabled === true || tenant?.settings?.enableGst === true;
+    const taxRate = tenant?.settings?.taxPercentage ?? 0;
+    const taxAmount = hasExplicitTax
+      ? Math.max(0, Number(order.taxAmount) || 0)
+      : (isTaxEnabled && taxRate > 0 ? Math.round(subTotal * (taxRate / 100)) : 0);
+    const discount = Math.max(0, Number(order.discountAmount || 0));
+    const expectedNet = Math.max(0, subTotal + taxAmount - discount);
+    const settledAmt = (typeof order.settledAmount === 'number' && !isNaN(order.settledAmount)) ? order.settledAmount : null;
+    const totalAmount = (settledAmt !== null && (discount === 0 || settledAmt <= expectedNet + 1))
+      ? (settledAmt === 0 && expectedNet > 0 ? expectedNet : settledAmt)
+      : expectedNet;
 
     const newInvoice = new Invoice({
       tenantId: orderTenantId,

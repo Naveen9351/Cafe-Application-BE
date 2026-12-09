@@ -14,6 +14,7 @@ const customerSchema = new mongoose.Schema({
   visitCount: { type: Number, default: 0 },
   totalSpent: { type: Number, default: 0 },
   isPhoneVerified: { type: Boolean, default: false },
+  notes: { type: String, default: '', trim: true },
   firstVisit: { type: Date, default: Date.now },
   lastVisit: { type: Date, default: Date.now },
   createdAt: { type: Date, default: Date.now }

@@ -11,6 +11,63 @@ const { MODULE_KEYS } = require('../config/subscriptionPlans');
 // Guard all Khata routes with module access check
 router.use([auth, checkModuleAccess(MODULE_KEYS.KHATA_LEDGER)]);
 
+const normalizePhone10 = (rawPhone) => {
+    const digits = String(rawPhone || '').replace(/[^0-9]/g, '');
+    if (!digits) return '';
+    return digits.length >= 10 ? digits.slice(-10) : digits;
+};
+
+/**
+ * Syncs linked Order when a Khata record receives a settlement payment
+ */
+const syncLinkedOrderOnKhataSettlement = async (record, receivedAmount) => {
+    if (!record || receivedAmount <= 0) return;
+    try {
+        let order = null;
+        if (record.orderId && mongoose.Types.ObjectId.isValid(record.orderId)) {
+            order = await Order.findById(record.orderId);
+        } else if (record.orderNumber) {
+            const ordQuery = { orderNumber: record.orderNumber };
+            if (record.tenantId) ordQuery.tenantId = record.tenantId;
+            order = await Order.findOne(ordQuery);
+        }
+        if (!order) return;
+
+        const discount = Math.max(0, Number(order.discountAmount) || 0);
+        const grossTotal = Number(order.total) || Number(order.totalAmount) || 0;
+        const netPayable = Math.max(0, grossTotal - discount);
+        const currentPaid = Math.max(0, Number(order.settledAmount ?? order.paidAmount ?? 0));
+        const nextPaid = netPayable > 0 ? Math.min(netPayable, currentPaid + receivedAmount) : (currentPaid + receivedAmount);
+
+        order.paidAmount = nextPaid;
+        order.settledAmount = nextPaid;
+
+        if (record.borrowAmount <= 0 || (netPayable > 0 && nextPaid >= netPayable)) {
+            order.paymentStatus = 'paid';
+            if (Array.isArray(order.items)) {
+                order.items.forEach(it => {
+                    it.isPaid = true;
+                    if (!it.paidAt) it.paidAt = new Date();
+                });
+            }
+        } else if (nextPaid > 0) {
+            order.paymentStatus = 'partial';
+        }
+
+        if (!order.paymentMethod) {
+            order.paymentMethod = 'Khata / Borrow';
+        }
+
+        await order.save();
+        if (global.io && order.tenantId) {
+            global.io.to(order.tenantId.toString()).emit('orderUpdate', order);
+            global.io.to(order.tenantId.toString()).emit('ordersRefresh');
+        }
+    } catch (syncErr) {
+        console.error('Khata -> Order sync error:', syncErr.message);
+    }
+};
+
 /**
  * Helper to ensure tenantId is resolved
  */
@@ -83,8 +140,7 @@ router.post('/', auth, async (req, res) => {
         const { orderId, orderNumber, customerName, customerPhone, totalBill, paidAmount, borrowAmount, notes, items } = req.body;
 
         const effectiveCustomerName = (customerName && String(customerName).trim()) ? String(customerName).trim() : 'Walk-in Guest';
-        let cleanPhone = String(customerPhone || '').replace(/[^0-9]/g, '');
-        if (!cleanPhone) cleanPhone = 'N/A';
+        const cleanPhone = normalizePhone10(customerPhone) || 'N/A';
 
         const parsedBill = Math.max(0, Number(totalBill) || (Number(paidAmount || 0) + Number(borrowAmount || 0)));
         const parsedPaid = Math.min(parsedBill, Math.max(0, Number(paidAmount) || 0));
@@ -175,6 +231,7 @@ router.put('/:id/settle', auth, async (req, res) => {
 
         record.updatedAt = new Date();
         await record.save();
+        await syncLinkedOrderOnKhataSettlement(record, received);
 
         res.json({
             success: true,
@@ -229,12 +286,13 @@ router.get('/customers', auth, async (req, res) => {
 
         const customerMap = new Map();
         records.forEach(r => {
-            const phone = String(r.customerPhone || '').trim();
-            const key = (phone && phone !== 'N/A') ? phone : `NAME_${String(r.customerName || 'Guest').toLowerCase().trim()}`;
+            const rawPhone = String(r.customerPhone || '').trim();
+            const stdPhone = normalizePhone10(rawPhone);
+            const key = (stdPhone && rawPhone !== 'N/A') ? stdPhone : `NAME_${String(r.customerName || 'Guest').toLowerCase().trim()}`;
             if (!customerMap.has(key)) {
                 customerMap.set(key, {
                     customerName: r.customerName || 'Walk-in Guest',
-                    customerPhone: phone || 'N/A',
+                    customerPhone: (stdPhone && rawPhone !== 'N/A') ? stdPhone : (rawPhone || 'N/A'),
                     totalBill: 0,
                     paidAmount: 0,
                     outstandingBalance: 0,
@@ -271,7 +329,8 @@ router.post('/customer-payment', auth, async (req, res) => {
         const tenantId = await getTenantId(req);
         const { customerPhone, customerName, amount, paymentMethod, notes } = req.body;
 
-        const cleanPhone = String(customerPhone || '').replace(/[^0-9]/g, '');
+        const rawDigits = String(customerPhone || '').replace(/[^0-9]/g, '');
+        const cleanPhone10 = normalizePhone10(customerPhone);
         const payAmount = Number(amount);
 
         if (isNaN(payAmount) || payAmount <= 0) {
@@ -282,8 +341,13 @@ router.post('/customer-payment', auth, async (req, res) => {
             status: { $in: ['pending', 'partially_settled'] }
         };
 
-        if (cleanPhone && cleanPhone !== 'N/A') {
-            match.customerPhone = cleanPhone;
+        if (cleanPhone10 && customerPhone !== 'N/A') {
+            if (cleanPhone10.length >= 10) {
+                const escaped10 = cleanPhone10.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                match.customerPhone = { $regex: new RegExp(`${escaped10}$`) };
+            } else {
+                match.customerPhone = rawDigits || cleanPhone10;
+            }
         } else if (customerName) {
             match.customerName = customerName;
         } else {
@@ -335,6 +399,7 @@ router.post('/customer-payment', auth, async (req, res) => {
 
             record.updatedAt = new Date();
             await record.save();
+            await syncLinkedOrderOnKhataSettlement(record, applyAmount);
             remainingPayment -= applyAmount;
             recordsUpdated++;
         }

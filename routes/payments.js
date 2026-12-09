@@ -8,6 +8,7 @@ const Customer = require('../models/Customer');
 const auth = require('../middleware/auth');
 const deductStockForOrder = require('../utils/stockDeductor');
 const { generateMeaningfulOrderNumber } = require('../utils/orderNumberGenerator');
+const { evaluateOperatingStatus } = require('../utils/operatingHours');
 const {
   getRazorpayInstance,
   getPlatformCommissionPercent,
@@ -296,6 +297,16 @@ router.post('/create-order', async (req, res) => {
       return res.status(403).json({
         error: 'QR ordering service for this restaurant is temporarily paused. Please contact the staff at the counter.',
         isServicePaused: true
+      });
+    }
+
+    const opStatus = evaluateOperatingStatus(tenant.settings?.operatingHours);
+    if (opStatus.isClosed) {
+      return res.status(403).json({
+        error: opStatus.message,
+        isServicePaused: true,
+        isCafeClosed: true,
+        operatingStatus: opStatus
       });
     }
 
