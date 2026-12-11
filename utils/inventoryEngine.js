@@ -859,16 +859,22 @@ async function produceSubRecipeBatch({
       createdBy: actorName
     }], session ? { session } : undefined);
 
-    const prevQty = Math.max(0, Number(semiInv.currentStock) || 0);
-    const prevVal = prevQty * (Number(semiInv.avgCostPerBaseUnit) || 0);
+    // Re-fetch semiInv after raw deductions in case any raw ingredient shares the same inventoryId
+    const freshSemiQ = Inventory.findOne({ _id: subRecipe.inventoryItemId, tenantId });
+    if (session) freshSemiQ.session(session);
+    const freshSemiInv = await freshSemiQ;
+    if (!freshSemiInv) throw new Error('Linked semi-finished inventory item not found');
+
+    const prevQty = Math.max(0, Number(freshSemiInv.currentStock) || 0);
+    const prevVal = prevQty * (Number(freshSemiInv.avgCostPerBaseUnit) || 0);
     const newQty = Math.round((prevQty + yieldAdded) * 10000) / 10000;
 
-    semiInv.currentStock = newQty;
-    semiInv.avgCostPerBaseUnit = newQty > 0 ? Math.round(((prevVal + totalRawCost) / newQty) * 100000) / 100000 : costPerUnit;
-    semiInv.isSemiFinished = true;
-    semiInv.isOutOfStock = newQty <= 0;
-    semiInv.lastRestockedAt = new Date();
-    await semiInv.save(session ? { session } : undefined);
+    freshSemiInv.currentStock = newQty;
+    freshSemiInv.avgCostPerBaseUnit = newQty > 0 ? Math.round(((prevVal + totalRawCost) / newQty) * 100000) / 100000 : costPerUnit;
+    freshSemiInv.isSemiFinished = true;
+    freshSemiInv.isOutOfStock = newQty <= 0;
+    freshSemiInv.lastRestockedAt = new Date();
+    await freshSemiInv.save(session ? { session } : undefined);
 
     await StockMovement.create([{
       tenantId,

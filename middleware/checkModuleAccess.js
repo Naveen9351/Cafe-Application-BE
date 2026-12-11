@@ -1,6 +1,27 @@
 const Tenant = require('../models/Tenant');
 const { getEffectiveTenantModules, MODULE_DEFINITIONS } = require('../config/subscriptionPlans');
 
+const subscriptionCache = new Map();
+const CACHE_TTL_MS = 60 * 1000;
+
+async function getTenantSubscription(tenantId) {
+  const key = String(tenantId);
+  const cached = subscriptionCache.get(key);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.subscription;
+  }
+
+  const tenant = await Tenant.findById(tenantId).select('subscription').lean();
+  if (!tenant) return null;
+
+  const subscription = tenant.subscription || {};
+  subscriptionCache.set(key, {
+    subscription,
+    expiresAt: Date.now() + CACHE_TTL_MS
+  });
+  return subscription;
+}
+
 /**
  * Middleware factory to enforce that the tenant has subscribed to a specific module.
  *
@@ -29,11 +50,10 @@ function checkModuleAccess(requiredModuleOrModules) {
       let subscription = req.tenant?.subscription;
 
       if (!subscription) {
-        const tenant = await Tenant.findById(tenantId).select('subscription').lean();
-        if (!tenant) {
+        subscription = await getTenantSubscription(tenantId);
+        if (!subscription) {
           return res.status(404).json({ error: 'Tenant not found' });
         }
-        subscription = tenant.subscription || {};
       }
 
       // If subscription is marked inactive or expired, checkSubscription handles that.

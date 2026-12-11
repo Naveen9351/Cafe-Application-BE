@@ -354,7 +354,10 @@ const queryGemini = async (prompt, systemInstruction = "") => {
     }
 
     const payload = {
-      contents: [{ parts: [{ text: prompt }] }]
+      contents: [{ parts: [{ text: prompt }] }],
+      generationConfig: {
+        thinkingConfig: { thinkingBudget: 0 }
+      }
     };
     if (systemInstruction) {
       payload.systemInstruction = { parts: [{ text: systemInstruction }] };
@@ -371,7 +374,8 @@ const queryGemini = async (prompt, systemInstruction = "") => {
 
         if (response.ok) {
           const data = await response.json();
-          const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+          const parts = data?.candidates?.[0]?.content?.parts || [];
+          const text = parts.filter(p => !p.thought && p.text).map(p => p.text).join('');
           if (text) return text;
         } else {
           const errText = await response.text();

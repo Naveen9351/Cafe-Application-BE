@@ -24,19 +24,20 @@ router.get('/', async (req, res) => {
 
     const filter = tenantId ? { tenantId } : {};
 
-    // Auto-clear any tables previously marked 'merged' so they appear completely free and ready for new orders
-    if (tenantId) {
-      try {
-        await Table.updateMany(
-          { tenantId, $or: [{ status: 'merged' }, { mergedInto: { $ne: null } }] },
-          { $set: { status: 'available', mergedInto: null, mergedAt: null } }
-        );
-      } catch (cleanErr) {
-        console.warn('Table merge cleanup error:', cleanErr.message);
-      }
-    }
-
     let tables = await Table.find(filter).sort({ createdAt: 1, _id: 1 }).lean();
+
+    // Auto-clear any tables previously marked 'merged' in the background without blocking GET
+    if (tenantId && tables.some(t => t.status === 'merged' || t.mergedInto != null)) {
+      tables = tables.map(t => (
+        (t.status === 'merged' || t.mergedInto != null)
+          ? { ...t, status: 'available', mergedInto: null, mergedAt: null }
+          : t
+      ));
+      Table.updateMany(
+        { tenantId, $or: [{ status: 'merged' }, { mergedInto: { $ne: null } }] },
+        { $set: { status: 'available', mergedInto: null, mergedAt: null } }
+      ).catch(cleanErr => console.warn('Table merge cleanup error:', cleanErr.message));
+    }
 
     if (tenantId && tables.length === 0) {
       const initialTables = [
