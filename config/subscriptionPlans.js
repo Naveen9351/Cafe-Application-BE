@@ -28,7 +28,8 @@ const MODULE_KEYS = {
   CUSTOMER_CRM: 'customer_crm',
   REPORTS_EXCEL: 'reports_excel',
   STAFF_MANAGEMENT: 'staff_management',
-  AI_COPILOT: 'ai_copilot'
+  AI_COPILOT: 'ai_copilot',
+  INVENTORY: 'inventory'
 };
 
 const MODULE_DEFINITIONS = [
@@ -154,6 +155,14 @@ const MODULE_DEFINITIONS = [
     description: 'Sales predictions, smart recommendations & Dineviq AI Assistant',
     category: 'pro',
     addonPrice: 199
+  },
+  {
+    id: MODULE_KEYS.INVENTORY,
+    number: 17,
+    name: 'Inventory & Smart BOM',
+    description: 'Raw material stock, kitchen prep batches, recipes & wastage tracking',
+    category: 'pro',
+    addonPrice: 299
   }
 ];
 
