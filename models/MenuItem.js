@@ -13,6 +13,8 @@ const menuItemSchema = new mongoose.Schema({
   category: { type: String, default: 'general', index: true },
   categoryId: { type: String, trim: true, index: true },
   image: { type: String, required: true }, // Cloudinary URL or safe fallback
+  imageHash: { type: String, trim: true, index: true }, // SHA-256 content hash for Cloudinary deduplication
+  imagePublicId: { type: String, trim: true, index: true }, // Cloudinary public_id for safe ref-counted cleanup
   isVeg: { type: Boolean, default: true },
   isAvailable: { type: Boolean, default: true },
   isStockOut: { type: Boolean, default: false }, // Auto-86 real-time stock lock (separate from owner's manual isAvailable toggle)

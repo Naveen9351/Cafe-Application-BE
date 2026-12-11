@@ -10,7 +10,13 @@ const auth = require('../middleware/auth');
 const checkRole = require('../middleware/checkRole');
 const MenuItem = require('../models/MenuItem');
 const Tenant = require('../models/Tenant');
-const { resolveFoodImage } = require('../utils/foodImageResolver');
+const { resolveFoodImage, isInvalidOrDefaultFoodUrl } = require('../utils/foodImageResolver');
+const {
+  uploadMenuAsset,
+  deleteCloudinaryImageIfUnused,
+  extractCloudinaryPublicId,
+  cleanupLocalFile
+} = require('../utils/cloudinaryMediaManager');
 const { computeTenantMenuAvailability } = require('../utils/availabilityEngine');
 const { evaluateOperatingStatus } = require('../utils/operatingHours');
 
@@ -52,48 +58,14 @@ const upload = multer({
   }
 });
 
-// Helper to safely upload file to Cloudinary with local static fallback
+// Helper to upload dish image with SHA-256 deduplication and local fallback
 const uploadDishImage = async (filePath, tenantId) => {
-  if (cloudinary.config().cloud_name && cloudinary.config().api_key) {
-    try {
-      const folder = tenantId ? `cafe/${tenantId}/menu` : 'cafe/general/menu';
-      const result = await cloudinary.uploader.upload(filePath, { folder });
-      // Delete temporary local file after Cloudinary upload
-      if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
-      return result.secure_url;
-    } catch (err) {
-      console.warn("Cloudinary upload failed, falling back to local static URL:", err.message);
-    }
-  }
-
-  // Fallback: Return relative local /uploads path
-  const filename = path.basename(filePath);
-  return `/uploads/${filename}`;
-};
-
-// Helper to delete image from Cloudinary
-const deleteCloudinaryImage = async (imageUrl) => {
-  if (!imageUrl || !imageUrl.includes('res.cloudinary.com')) return;
-  try {
-    const urlParts = imageUrl.split('/');
-    const uploadIndex = urlParts.indexOf('upload');
-    if (uploadIndex === -1) return;
-    
-    let publicIdParts = urlParts.slice(uploadIndex + 1);
-    if (publicIdParts[0] && publicIdParts[0].startsWith('v')) {
-      publicIdParts = publicIdParts.slice(1);
-    }
-    
-    const fullFilename = publicIdParts.join('/');
-    const publicId = fullFilename.substring(0, fullFilename.lastIndexOf('.'));
-    
-    if (publicId && cloudinary.config().cloud_name) {
-      console.log(`🗑️ Deleting image from Cloudinary: ${publicId}`);
-      await cloudinary.uploader.destroy(publicId);
-    }
-  } catch (err) {
-    console.error("Cloudinary Image Deletion Error:", err.message);
-  }
+  return uploadMenuAsset({
+    filePath,
+    tenantId,
+    cloudinary,
+    MenuItem
+  });
 };
 
 // GET Public Menu (Filter by Tenant)
@@ -176,11 +148,11 @@ router.get('/', async (req, res) => {
     
 
     
-    // Auto-repair items with missing, broken, or rate-limited pollinations images
+    // Auto-repair items with missing, broken, pollinations, or legacy egg-bowl default images
     const items = rawItems.map(item => {
-      if (!item.image || typeof item.image !== 'string' || item.image.includes('pollinations.ai') || (!item.image.startsWith('http://') && !item.image.startsWith('https://') && !item.image.startsWith('/uploads'))) {
-        item.image = resolveFoodImage(item.name, item.category);
-        MenuItem.updateOne({ _id: item._id }, { image: item.image }).exec().catch(() => {});
+      if (isInvalidOrDefaultFoodUrl(item.image)) {
+        item.image = resolveFoodImage(item.name, item.category, item.isVeg !== false);
+        MenuItem.updateOne({ _id: item._id }, { image: item.image, imageHash: null, imagePublicId: null }).exec().catch(() => {});
       }
       if (!item.categoryId && item.category) {
         item.categoryId = String(item.category).toLowerCase().trim().replace(/\s+/g, '-');
@@ -288,13 +260,28 @@ router.post(
         }
       }
 
+      const itemTenantId = req.body.tenantId || req.headers['x-tenant-id'] || req.tenantId || req.user?.tenantId || '6a762ef86c9d5c8be315f10a';
+      const parsedIsVeg = isVeg !== undefined ? (isVeg === 'true' || isVeg === true) : true;
+
       let imageUrl = req.body.image || '';
+      let imageHash = null;
+      let imagePublicId = null;
+
       if (req.file) {
-        imageUrl = await uploadDishImage(req.file.path, req.tenantId || req.user?.tenantId);
+        const uploaded = await uploadDishImage(req.file.path, itemTenantId);
+        imageUrl = uploaded.imageUrl;
+        imageHash = uploaded.imageHash;
+        imagePublicId = uploaded.imagePublicId;
+      } else if (imageUrl && imageUrl.includes('res.cloudinary.com')) {
+        const matchedRef = await MenuItem.findOne({ image: imageUrl }).select('imageHash imagePublicId').lean();
+        imageHash = matchedRef?.imageHash || null;
+        imagePublicId = matchedRef?.imagePublicId || extractCloudinaryPublicId(imageUrl);
       }
-      
-      if (!imageUrl || typeof imageUrl !== 'string' || imageUrl.includes('pollinations.ai') || (!imageUrl.startsWith('http://') && !imageUrl.startsWith('https://') && !imageUrl.startsWith('/uploads'))) {
-        imageUrl = resolveFoodImage(name, category);
+
+      if (isInvalidOrDefaultFoodUrl(imageUrl)) {
+        imageUrl = resolveFoodImage(name, category, parsedIsVeg);
+        imageHash = null;
+        imagePublicId = null;
       }
 
       let variantsArr = [];
@@ -331,7 +318,6 @@ router.post(
         }
       }
 
-      const itemTenantId = req.body.tenantId || req.headers['x-tenant-id'] || req.tenantId || req.user?.tenantId || '6a762ef86c9d5c8be315f10a';
       const newItem = new MenuItem({
         tenantId: itemTenantId,
         name: name.trim(),
@@ -340,7 +326,9 @@ router.post(
         category: category.trim(),
         categoryId: String(categoryId).trim(),
         image: imageUrl,
-        isVeg: isVeg !== undefined ? (isVeg === 'true' || isVeg === true) : true,
+        imageHash,
+        imagePublicId,
+        isVeg: parsedIsVeg,
         isAvailable: isAvailable !== undefined ? (isAvailable === 'true' || isAvailable === true) : true,
         discount: discountObj,
         variants: variantsArr,
@@ -402,8 +390,8 @@ router.post(
         }
 
         let imageUrl = item.image || '';
-        if (!imageUrl || typeof imageUrl !== 'string' || imageUrl.includes('pollinations.ai') || (!imageUrl.startsWith('http://') && !imageUrl.startsWith('https://') && !imageUrl.startsWith('/uploads'))) {
-          imageUrl = resolveFoodImage(name, category);
+        if (isInvalidOrDefaultFoodUrl(imageUrl)) {
+          imageUrl = resolveFoodImage(name, category, isVeg);
         }
 
         validDocs.push({
@@ -595,15 +583,43 @@ router.put('/:id', [auth, checkRole(['admin', 'super_admin'])], upload.single('i
       updateData.addons = addonsArr;
     }
 
-    if (req.file) {
-      updateData.image = await uploadDishImage(req.file.path, req.tenantId || req.user?.tenantId);
-    } else if (req.body.image) {
-      updateData.image = req.body.image;
-    }
-
     let filter = { _id: req.params.id };
     if (req.tenantId && req.user.role !== 'super_admin') {
       filter.tenantId = req.tenantId;
+    }
+
+    const existingItem = await MenuItem.findOne(filter).lean();
+    if (!existingItem) {
+      cleanupLocalFile(req.file?.path);
+      return res.status(404).json({ error: 'Item not found or unauthorized' });
+    }
+
+    const nextName = updateData.name !== undefined ? updateData.name : existingItem.name;
+    const nextCategory = updateData.category !== undefined ? updateData.category : existingItem.category;
+    const nextIsVeg = updateData.isVeg !== undefined ? updateData.isVeg : (existingItem.isVeg !== false);
+
+    if (req.file) {
+      const uploaded = await uploadDishImage(req.file.path, req.tenantId || req.user?.tenantId || existingItem.tenantId);
+      updateData.image = uploaded.imageUrl;
+      updateData.imageHash = uploaded.imageHash;
+      updateData.imagePublicId = uploaded.imagePublicId;
+    } else if (req.body.image !== undefined) {
+      const rawImg = req.body.image;
+      if (isInvalidOrDefaultFoodUrl(rawImg)) {
+        updateData.image = resolveFoodImage(nextName, nextCategory, nextIsVeg);
+        updateData.imageHash = null;
+        updateData.imagePublicId = null;
+      } else if (rawImg !== existingItem.image) {
+        updateData.image = rawImg;
+        if (rawImg.includes('res.cloudinary.com')) {
+          const matchedRef = await MenuItem.findOne({ image: rawImg }).select('imageHash imagePublicId').lean();
+          updateData.imageHash = matchedRef?.imageHash || null;
+          updateData.imagePublicId = matchedRef?.imagePublicId || extractCloudinaryPublicId(rawImg);
+        } else {
+          updateData.imageHash = null;
+          updateData.imagePublicId = null;
+        }
+      }
     }
 
     const item = await MenuItem.findOneAndUpdate(
@@ -614,9 +630,22 @@ router.put('/:id', [auth, checkRole(['admin', 'super_admin'])], upload.single('i
 
     if (!item) return res.status(404).json({ error: 'Item not found or unauthorized' });
 
+    // Safely delete old Cloudinary asset if image changed/removed AND no other item references it
+    if (updateData.image && existingItem.image && existingItem.image !== updateData.image) {
+      await deleteCloudinaryImageIfUnused({
+        imageUrl: existingItem.image,
+        imagePublicId: existingItem.imagePublicId,
+        excludeItemId: existingItem._id,
+        cloudinary,
+        MenuItem,
+        Tenant
+      });
+    }
+
     res.json(item);
 
   } catch (err) {
+    cleanupLocalFile(req.file?.path);
     console.error('Update item error:', err);
     res.status(500).json({ error: 'Server error: ' + err.message });
   }
@@ -630,14 +659,22 @@ router.delete('/:id', [auth, checkRole(['admin', 'super_admin'])], async (req, r
       filter.tenantId = req.tenantId;
     }
 
-    const item = await MenuItem.findOne(filter);
+    const item = await MenuItem.findOne(filter).lean();
     if (!item) return res.status(404).json({ error: 'Item not found or unauthorized' });
 
+    await MenuItem.deleteOne({ _id: item._id });
+
     if (item.image) {
-      await deleteCloudinaryImage(item.image);
+      await deleteCloudinaryImageIfUnused({
+        imageUrl: item.image,
+        imagePublicId: item.imagePublicId,
+        excludeItemId: item._id,
+        cloudinary,
+        MenuItem,
+        Tenant
+      });
     }
 
-    await MenuItem.deleteOne({ _id: item._id });
     res.json({ message: 'Item deleted successfully', id: req.params.id });
   } catch (err) {
     console.error('Delete item error:', err);

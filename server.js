@@ -96,6 +96,7 @@ app.use(express.json({
 }));
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 app.use('/uploads', express.static(path.join(__dirname, 'uploads'), { maxAge: '1d' }));
+app.use('/assets', express.static(path.join(__dirname, 'public/assets'), { maxAge: '7d' }));
 
 // Health check endpoint for uptime pingers
 app.get('/health', (req, res) => res.status(200).json({ status: 'ok', timestamp: new Date() }));
@@ -237,4 +238,4 @@ server.listen(PORT, () => {
   console.log(`🚀 High-Performance Server running on port ${PORT}`);
 
   setTimeout(autoRestoreSavedSessions, 6000);
-});
+});

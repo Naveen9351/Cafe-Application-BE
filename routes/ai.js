@@ -12,6 +12,8 @@ const Order = require('../models/Order');
 const Inventory = require('../models/Inventory');
 const MenuItem = require('../models/MenuItem');
 const Tenant = require('../models/Tenant');
+const { resolveFoodImage, DEFAULT_FOOD_IMAGE } = require('../utils/foodImageResolver');
+const { uploadMenuAsset } = require('../utils/cloudinaryMediaManager');
 
 const upload = multer({ dest: 'uploads/' });
 
@@ -1129,33 +1131,40 @@ router.post('/enrich-image', auth, async (req, res) => {
     return res.status(400).json({ error: "itemName is required" });
   }
 
-  try {
-    console.log(`🖼️ Searching Web CDN & AI photos for dish [${itemName}]...`);
+  const isVeg = String(type || 'veg').toLowerCase() !== 'non-veg';
+  const NON_VEG_IMAGE_TERMS = /\b(chicken|mutton|egg|eggs|omelette|fish|prawn|prawns|shrimp|beef|pork|meat|lamb|steak|bacon|ham|turkey|duck|salmon|tuna|crab|lobster|keema)\b/i;
 
-    let fetchRes = null;
+  try {
+    console.log(`🖼️ Searching Web CDN & AI photos for ${isVeg ? 'Veg' : 'Non-Veg'} dish [${itemName}]...`);
+
+    let imageBuffer = null;
     let imageSourceType = "web_cdn";
 
-    // Tier 1: Real Web / CDN / Wikimedia Commons Dish Photo Search (First Preference)
+    // Tier 1: Real Web / CDN / Wikimedia Commons Dish Photo Search (Dietary Safe)
     try {
-      const queryTerm = encodeURIComponent(`${itemName} food`);
-      const wikiUrl = `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrsearch=${queryTerm}&gsrlimit=4&prop=imageinfo&iiprop=url|mime&format=json&origin=*`;
+      const searchPhrase = isVeg ? `${itemName} vegetarian food` : `${itemName} food`;
+      const queryTerm = encodeURIComponent(searchPhrase);
+      const wikiUrl = `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrsearch=${queryTerm}&gsrlimit=6&prop=imageinfo&iiprop=url|mime&format=json&origin=*`;
       const wikiRes = await fetch(wikiUrl);
       if (wikiRes.ok) {
         const wikiData = await wikiRes.json();
         const pages = wikiData?.query?.pages;
         if (pages) {
           for (const pageId of Object.keys(pages)) {
+            const pageTitle = String(pages[pageId]?.title || '');
             const imageInfo = pages[pageId]?.imageinfo?.[0];
-            const imgUrl = imageInfo?.url;
+            const imgUrl = imageInfo?.url || '';
             const mime = imageInfo?.mime || '';
+            if (isVeg && (NON_VEG_IMAGE_TERMS.test(pageTitle) || NON_VEG_IMAGE_TERMS.test(imgUrl))) {
+              continue;
+            }
             if (imgUrl && (mime.includes('jpeg') || mime.includes('png') || mime.includes('webp') || imgUrl.endsWith('.jpg') || imgUrl.endsWith('.png'))) {
               console.log(`🔍 Found real web photo for [${itemName}] on Wikimedia CDN: ${imgUrl}`);
               const webFetch = await fetch(imgUrl, { headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' } });
               if (webFetch.ok) {
                 const b = Buffer.from(await webFetch.arrayBuffer());
                 if (b.length > 5000) {
-                  fetchRes = webFetch;
-                  fetchRes._buffer = b;
+                  imageBuffer = b;
                   imageSourceType = "web_cdn";
                   break;
                 }
@@ -1168,18 +1177,20 @@ router.post('/enrich-image', auth, async (req, res) => {
       console.warn(`Web CDN search error for [${itemName}]:`, e.message);
     }
 
-    // Tier 2: Pollinations AI Generation (If Web/CDN search returns no image or unreadable buffer)
-    if (!fetchRes) {
+    // Tier 2: Pollinations AI Generation (Strict Veg/Non-Veg Prompt)
+    if (!imageBuffer) {
       try {
         console.log(`✨ Generating AI dish image for [${itemName}] via Pollinations...`);
-        const aiPrompt = `Professional restaurant menu photograph. Dish: ${itemName}. Category: ${category || 'food'}. Type: ${type || 'veg'}. Clean restaurant presentation, photorealistic 8k, neutral background, studio lighting. No text, no labels.`;
+        const dietHint = isVeg
+          ? '100% strictly vegetarian dish, no meat, no chicken, no eggs, no fish'
+          : 'non-vegetarian dish';
+        const aiPrompt = `Professional Indian cafe restaurant menu photograph. Dish: ${itemName}. Category: ${category || 'food'}. Dietary: ${dietHint}. Clean restaurant presentation, photorealistic, studio lighting, no text, no labels.`;
         const pollinationsUrl = `https://image.pollinations.ai/prompt/${encodeURIComponent(aiPrompt)}?width=500&height=400&nologo=true&seed=${Math.floor(Math.random() * 100000)}`;
         const aiFetch = await fetch(pollinationsUrl);
         if (aiFetch.ok) {
           const b = Buffer.from(await aiFetch.arrayBuffer());
           if (b.length > 3000) {
-            fetchRes = aiFetch;
-            fetchRes._buffer = b;
+            imageBuffer = b;
             imageSourceType = "ai_generated";
           }
         }
@@ -1188,57 +1199,41 @@ router.post('/enrich-image', auth, async (req, res) => {
       }
     }
 
-    // Tier 3: Category Food Photo Fallback
-    if (!fetchRes) {
-      console.log(`⚡ Using high-res category dish photo fallback for [${itemName}]...`);
-      const catImages = {
-        'hot-coffee': 'https://images.unsplash.com/photo-1572442388796-11668a67e53d?auto=format&fit=crop&q=80&w=500',
-        'cold-coffee': 'https://images.unsplash.com/photo-1517701604599-bb29b565090c?auto=format&fit=crop&q=80&w=500',
-        burger: 'https://images.unsplash.com/photo-1568901346375-23c9450c58cd?auto=format&fit=crop&q=80&w=500',
-        pizza: 'https://images.unsplash.com/photo-1513104890138-7c749659a591?auto=format&fit=crop&q=80&w=500',
-        sandwich: 'https://images.unsplash.com/photo-1525351484163-7529414344d8?auto=format&fit=crop&q=80&w=500',
-        pasta: 'https://images.unsplash.com/photo-1551183053-bf91a1d81141?auto=format&fit=crop&q=80&w=500',
-        desserts: 'https://images.unsplash.com/photo-1587314168485-3236d6710814?auto=format&fit=crop&q=80&w=500',
-        'cold-drinks': 'https://images.unsplash.com/photo-1513558161293-cdaf765ed2fd?auto=format&fit=crop&q=80&w=500',
-        shakes: 'https://images.unsplash.com/photo-1572490122747-3968b75cc699?auto=format&fit=crop&q=80&w=500',
-        default: 'https://images.unsplash.com/photo-1546069901-ba9599a7e63c?auto=format&fit=crop&q=80&w=500'
-      };
-
-      const fallbackUrl = catImages[category?.toLowerCase()] || catImages.default;
-      fetchRes = await fetch(fallbackUrl);
-      if (fetchRes.ok) {
-        fetchRes._buffer = Buffer.from(await fetchRes.arrayBuffer());
-        imageSourceType = "category_fallback";
-      }
-    }
-
-    if (!fetchRes || !fetchRes._buffer) {
-      throw new Error("Unable to fetch dish photo from image providers");
-    }
-
-    const buffer = fetchRes._buffer;
-
-    // Upload verified image buffer to Cloudinary
-    const folder = req.tenantId ? `cafe/${req.tenantId}/menu` : 'cafe/general/menu';
-    const uploadResult = await new Promise((resolve, reject) => {
-      const stream = cloudinary.uploader.upload_stream(
-        { folder, public_id: `dish_${itemId || Date.now()}` },
-        (error, result) => {
-          if (error) reject(error);
-          else resolve(result);
+    // Tier 3: Veg-safe Curated / Pure-Veg Default Fallback (zero wasted Cloudinary upload)
+    if (!imageBuffer) {
+      const resolvedFallbackUrl = resolveFoodImage(itemName, category, isVeg) || DEFAULT_FOOD_IMAGE;
+      console.log(`⚡ Using curated/default photo fallback for [${itemName}]: ${resolvedFallbackUrl}`);
+      return res.json({
+        success: true,
+        itemId: itemId,
+        image: {
+          url: resolvedFallbackUrl,
+          source: "curated_fallback",
+          status: "validated",
+          confidence: 0.9
         }
-      );
-      stream.end(buffer);
+      });
+    }
+
+    // Upload verified image buffer to Cloudinary with SHA-256 deduplication
+    const uploaded = await uploadMenuAsset({
+      buffer: imageBuffer,
+      tenantId: req.tenantId || req.user?.tenantId,
+      cloudinary,
+      MenuItem
     });
 
-    console.log(`✅ Uploaded dish image for [${itemName}] (${imageSourceType}) to Cloudinary: ${uploadResult.secure_url}`);
+    console.log(`✅ Uploaded/reused dish image for [${itemName}] (${imageSourceType}, dedup=${uploaded.deduplicated}): ${uploaded.imageUrl}`);
 
     res.json({
       success: true,
       itemId: itemId,
       image: {
-        url: uploadResult.secure_url,
-        source: "ai_generated",
+        url: uploaded.imageUrl,
+        imageHash: uploaded.imageHash,
+        imagePublicId: uploaded.imagePublicId,
+        deduplicated: uploaded.deduplicated,
+        source: imageSourceType,
         status: "validated",
         confidence: 0.95
       }
