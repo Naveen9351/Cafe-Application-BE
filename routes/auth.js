@@ -8,6 +8,7 @@ const User = require('../models/User');
 const Tenant = require('../models/Tenant');
 const OnboardingRequest = require('../models/OnboardingRequest');
 const emailService = require('../utils/emailService');
+const auth = require('../middleware/auth');
 
 // Login Route
 router.post(
@@ -703,5 +704,43 @@ router.post(
         }
     }
 );
+
+// Save FCM Token for Push Notifications
+router.post('/fcm-token', auth, async (req, res) => {
+    try {
+        const { token } = req.body;
+        if (!token || typeof token !== 'string' || !token.trim()) {
+            return res.status(400).json({ error: 'Valid FCM token is required' });
+        }
+
+        await User.findByIdAndUpdate(req.user.id, {
+            $addToSet: { fcmTokens: token.trim() }
+        });
+
+        return res.json({ success: true, message: 'FCM token saved' });
+    } catch (err) {
+        console.error('Save FCM token error:', err);
+        return res.status(500).json({ error: 'Failed to save FCM token: ' + err.message });
+    }
+});
+
+// Remove FCM Token on Logout
+router.delete('/fcm-token', auth, async (req, res) => {
+    try {
+        const { token } = req.body;
+        if (!token || typeof token !== 'string' || !token.trim()) {
+            return res.status(400).json({ error: 'Valid FCM token is required' });
+        }
+
+        await User.findByIdAndUpdate(req.user.id, {
+            $pull: { fcmTokens: token.trim() }
+        });
+
+        return res.json({ success: true, message: 'FCM token removed' });
+    } catch (err) {
+        console.error('Remove FCM token error:', err);
+        return res.status(500).json({ error: 'Failed to remove FCM token: ' + err.message });
+    }
+});
 
 module.exports = router;

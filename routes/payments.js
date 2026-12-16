@@ -9,6 +9,7 @@ const auth = require('../middleware/auth');
 const { deductOrderInventoryIfNeeded } = require('../utils/inventoryEngine');
 const { generateMeaningfulOrderNumber } = require('../utils/orderNumberGenerator');
 const { evaluateOperatingStatus } = require('../utils/operatingHours');
+const { sendNewOrderNotification } = require('../utils/fcm');
 const {
   getRazorpayInstance,
   getPlatformCommissionPercent,
@@ -631,6 +632,7 @@ router.post('/verify', async (req, res) => {
     emitTenantEvent(order.tenantId, 'newOrder', order);
     emitTenantEvent(order.tenantId, 'orderUpdate', order);
     emitTenantEvent(order.tenantId, 'ordersRefresh', {});
+    sendNewOrderNotification(order.tenantId, order).catch(() => {});
 
     res.json({
       success: true,

@@ -22,6 +22,7 @@ const Tenant = require('../models/Tenant');
 const { generateMeaningfulOrderNumber } = require('../utils/orderNumberGenerator');
 const { computeFinancialTelemetry } = require('../utils/financialTelemetryEngine');
 const { evaluateOperatingStatus } = require('../utils/operatingHours');
+const { sendNewOrderNotification } = require('../utils/fcm');
 
 // Helper to calculate IST (Asia/Kolkata, UTC+05:30) date boundaries
 const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
@@ -584,6 +585,9 @@ router.post(
       if (global.io) {
         global.io.to(tenantId.toString()).emit('newOrder', newOrder);
       }
+
+      // 5. Send FCM Push Notification (non-blocking)
+      sendNewOrderNotification(tenantId, newOrder).catch(() => {});
 
       res.status(201).json(newOrder);
 

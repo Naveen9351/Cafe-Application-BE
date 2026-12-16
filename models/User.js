@@ -31,6 +31,7 @@ const userSchema = new mongoose.Schema({
   lastLogin: { type: Date },
   resetPasswordToken: { type: String },
   resetPasswordExpires: { type: Date },
+  fcmTokens: { type: [String], default: [] },
   createdAt: { type: Date, default: Date.now }
 });
 
