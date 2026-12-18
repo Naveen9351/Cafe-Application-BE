@@ -76,7 +76,7 @@ router.post('/', auth, async (req, res) => {
         const name = (req.body.fullName || req.body.name || '').trim();
         const email = (req.body.username || req.body.email || '').toLowerCase().trim();
         const password = req.body.password;
-        const phone = (req.body.phone || '').trim();
+        const cleanPhone = String(req.body.phone || '').trim() || undefined;
         const rawRole = req.body.role || req.body.designation || 'cashier';
         const role = normalizeStaffRole(rawRole);
         const designation = String(rawRole).trim();
@@ -90,11 +90,21 @@ router.post('/', auth, async (req, res) => {
             });
         }
 
-        if (phone && !/^[0-9]{10}$/.test(phone)) {
+        if (cleanPhone && !/^[0-9]{10}$/.test(cleanPhone)) {
             return res.status(400).json({
                 success: false,
                 error: 'Staff mobile number must be exactly 10 digits'
             });
+        }
+
+        if (cleanPhone) {
+            const dupPhone = await User.findOne({ phone: cleanPhone }).lean();
+            if (dupPhone) {
+                return res.status(400).json({
+                    success: false,
+                    error: 'Mobile number is already in use'
+                });
+            }
         }
 
         const existing = await User.findOne({
@@ -116,7 +126,7 @@ router.post('/', auth, async (req, res) => {
             fullName: name,
             email,
             username: email,
-            phone,
+            phone: cleanPhone,
             password: hashedPassword,
             role,
             designation,
@@ -174,11 +184,17 @@ router.put('/:id', auth, async (req, res) => {
             staff.username = email;
         }
         if (phone !== undefined) {
-            const clean = phone.trim();
-            if (clean && !/^[0-9]{10}$/.test(clean)) {
+            const cleanPhone = String(phone || '').trim() || undefined;
+            if (cleanPhone && !/^[0-9]{10}$/.test(cleanPhone)) {
                 return res.status(400).json({ success: false, error: 'Staff mobile number must be exactly 10 digits' });
             }
-            staff.phone = clean;
+            if (cleanPhone) {
+                const dupPhone = await User.findOne({ phone: cleanPhone, _id: { $ne: staff._id } }).lean();
+                if (dupPhone) {
+                    return res.status(400).json({ success: false, error: 'Mobile number is already in use' });
+                }
+            }
+            staff.phone = cleanPhone;
         }
         if (password) {
             const salt = await bcrypt.genSalt(10);

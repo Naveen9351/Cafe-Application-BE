@@ -8,7 +8,33 @@ const User = require('../models/User');
 const Tenant = require('../models/Tenant');
 const OnboardingRequest = require('../models/OnboardingRequest');
 const emailService = require('../utils/emailService');
+const { sendSmsOtp } = require('../utils/smsService');
 const auth = require('../middleware/auth');
+
+function normalizePhone10(rawPhone) {
+    const digits = String(rawPhone || '').replace(/\D/g, '');
+    const last10 = digits.length > 10 ? digits.slice(-10) : digits;
+    return /^[0-9]{10}$/.test(last10) ? last10 : null;
+}
+
+function formatAuthUserResponse(user) {
+    const rLogo = user.tenantId?.logo || user.tenantId?.settings?.logo || null;
+    return {
+        id: user._id,
+        name: user.name,
+        email: user.email,
+        phone: user.phone || '',
+        role: user.role,
+        designation: user.designation || user.role,
+        permissions: user.permissions || {},
+        tenantId: user.tenantId?._id || null,
+        tenantName: user.tenantId?.name || 'Platform Admin',
+        operatingMode: user.tenantId?.operatingMode || user.tenantId?.settings?.operatingMode || 'dine_in',
+        restaurantName: user.tenantId?.name || user.name,
+        restaurantLogo: rLogo,
+        logo: rLogo
+    };
+}
 
 // Login Route
 router.post(
@@ -73,7 +99,7 @@ router.post(
             }
 
             // Check User Status
-            if (user.status !== 'active') {
+            if (user.status && user.status !== 'active') {
                 return res.status(403).json({ error: 'Your account is inactive or suspended. Please contact support.' });
             }
 
@@ -108,24 +134,9 @@ router.post(
                 console.warn("Could not save last login timestamp:", saveErr.message);
             }
 
-            const rLogo = user.tenantId?.logo || user.tenantId?.settings?.logo || null;
-
             res.json({
                 token,
-                user: {
-                    id: user._id,
-                    name: user.name,
-                    email: user.email,
-                    role: user.role,
-                    designation: user.designation || user.role,
-                    permissions: user.permissions || {},
-                    tenantId: user.tenantId?._id || null,
-                    tenantName: user.tenantId?.name || 'Platform Admin',
-                    operatingMode: user.tenantId?.operatingMode || user.tenantId?.settings?.operatingMode || 'dine_in',
-                    restaurantName: user.tenantId?.name || user.name,
-                    restaurantLogo: rLogo,
-                    logo: rLogo
-                }
+                user: formatAuthUserResponse(user)
             });
         } catch (err) {
             console.error('Login error:', err);
@@ -148,27 +159,110 @@ router.get('/verify-session', async (req, res) => {
             return res.status(401).json({ error: 'Session invalid or account deactivated', valid: false });
         }
 
-        const rLogo = user.tenantId?.logo || user.tenantId?.settings?.logo || null;
-
         res.json({
             valid: true,
-            user: {
-                id: user._id,
-                name: user.name,
-                email: user.email,
-                role: user.role,
-                designation: user.designation || user.role,
-                permissions: user.permissions || {},
-                tenantId: user.tenantId?._id || null,
-                tenantName: user.tenantId?.name || 'Platform Admin',
-                operatingMode: user.tenantId?.operatingMode || user.tenantId?.settings?.operatingMode || 'dine_in',
-                restaurantName: user.tenantId?.name || user.name,
-                restaurantLogo: rLogo,
-                logo: rLogo
-            }
+            user: formatAuthUserResponse(user)
         });
     } catch (err) {
         res.status(401).json({ error: 'Token expired or invalid', valid: false });
+    }
+});
+
+// Send Mobile Login OTP
+router.post('/send-login-otp', async (req, res) => {
+    try {
+        const cleanPhone = normalizePhone10(req.body?.phone);
+        if (!cleanPhone) {
+            return res.status(400).json({ error: 'Please enter a valid 10-digit mobile number' });
+        }
+
+        const user = await User.findOne({ phone: cleanPhone }).populate('tenantId');
+        if (!user) {
+            return res.status(404).json({ error: 'No account registered with this mobile number' });
+        }
+
+        if (user.status && user.status !== 'active') {
+            return res.status(403).json({ error: 'Your account is inactive.' });
+        }
+
+        const otp = Math.floor(100000 + Math.random() * 900000).toString();
+        user.loginOtp = otp;
+        user.loginOtpExpiresAt = new Date(Date.now() + 10 * 60 * 1000);
+        user.loginOtpAttempts = 0;
+        await user.save();
+
+        await sendSmsOtp(cleanPhone, otp);
+
+        return res.json({
+            success: true,
+            message: `OTP sent to ${cleanPhone}`
+        });
+    } catch (err) {
+        console.error('Send login OTP error:', err);
+        return res.status(500).json({ error: 'Failed to send login OTP. Please try again.' });
+    }
+});
+
+// Verify Mobile Login OTP
+router.post('/verify-login-otp', async (req, res) => {
+    try {
+        const cleanPhone = normalizePhone10(req.body?.phone);
+        if (!cleanPhone) {
+            return res.status(400).json({ error: 'Please enter a valid 10-digit mobile number' });
+        }
+
+        const cleanOtp = String(req.body?.otp || '').trim();
+        if (!/^[0-9]{6}$/.test(cleanOtp)) {
+            return res.status(400).json({ error: 'Please enter a valid 6-digit OTP' });
+        }
+
+        const user = await User.findOne({ phone: cleanPhone }).populate('tenantId');
+        if (!user) {
+            return res.status(404).json({ error: 'Account not found' });
+        }
+
+        if (user.status && user.status !== 'active') {
+            return res.status(403).json({ error: 'Your account is inactive' });
+        }
+
+        if (!user.loginOtp || !user.loginOtpExpiresAt) {
+            return res.status(400).json({ error: 'Please request a new OTP first' });
+        }
+
+        if (Date.now() > user.loginOtpExpiresAt.getTime()) {
+            return res.status(400).json({ error: 'OTP expired. Please request a new OTP.' });
+        }
+
+        if ((user.loginOtpAttempts || 0) >= 5) {
+            return res.status(429).json({ error: 'Too many wrong attempts. Please request a new OTP.' });
+        }
+
+        if (cleanOtp !== String(user.loginOtp)) {
+            user.loginOtpAttempts = (user.loginOtpAttempts || 0) + 1;
+            await user.save();
+            return res.status(400).json({ error: 'Invalid OTP' });
+        }
+
+        user.loginOtp = undefined;
+        user.loginOtpExpiresAt = undefined;
+        user.loginOtpAttempts = 0;
+        user.lastLogin = new Date();
+        await user.save();
+
+        const payload = {
+            id: user._id,
+            role: user.role,
+            tenantId: user.tenantId?._id || null
+        };
+        const token = jwt.sign(payload, process.env.JWT_SECRET, { expiresIn: '60d' });
+
+        return res.json({
+            token,
+            user: formatAuthUserResponse(user)
+        });
+    } catch (err) {
+        console.error('Verify login OTP error:', err);
+        return res.status(500).json({ error: 'Failed to verify login OTP. Please try again.' });
     }
 });
 
