@@ -19,6 +19,7 @@ const {
     calculateCustomPlanPrice
 } = require('../config/subscriptionPlans');
 const {
+    resolvePlanDetails,
     checkAndActivateQueuedSubscription,
     getNormalizedSubscriptionHistory,
     applySubscription
@@ -573,6 +574,89 @@ router.get('/:id/subscription-history', auth, async (req, res) => {
     }
 });
 
+// Revoke / Remove a Queued (Waiting) Subscription Plan (Super Admin)
+router.put('/:id/revoke-queued-subscription', [auth, checkRole(['super_admin'])], async (req, res) => {
+    try {
+        const { plan, startDate, endDate, revokeAll } = req.body || {};
+        const tenant = await Tenant.findById(req.params.id);
+        if (!tenant) return res.status(404).json({ error: 'Tenant not found' });
+
+        if (!Array.isArray(tenant.subscriptionQueue)) tenant.subscriptionQueue = [];
+        if (!Array.isArray(tenant.subscriptionHistory)) tenant.subscriptionHistory = [];
+
+        const now = new Date();
+        let removedCount = 0;
+
+        if (revokeAll) {
+            removedCount = tenant.subscriptionQueue.length;
+            tenant.subscriptionQueue = [];
+            tenant.subscriptionHistory.forEach(item => {
+                const s = (item.status || '').toLowerCase();
+                if (s === 'queued' || s === 'waiting') {
+                    item.status = 'deactivated';
+                    item.actionDate = now;
+                    item.notes = (item.notes || '') + ' | Revoked by Super Admin';
+                }
+            });
+        } else {
+            const targetStart = startDate ? new Date(startDate).getTime() : null;
+            const targetEnd = endDate ? new Date(endDate).getTime() : null;
+            const targetPlanLower = String(plan || '').toLowerCase();
+
+            const qIdx = tenant.subscriptionQueue.findIndex(q => {
+                const qStart = q.startDate ? new Date(q.startDate).getTime() : null;
+                const qEnd = q.endDate ? new Date(q.endDate).getTime() : null;
+                const qName = String(q.planDisplayName || q.plan || '').toLowerCase();
+                const dateMatches = (!targetStart || qStart === targetStart) && (!targetEnd || qEnd === targetEnd);
+                const planMatches = !targetPlanLower || qName === targetPlanLower || String(q.plan || '').toLowerCase() === targetPlanLower;
+                return dateMatches && planMatches;
+            });
+
+            if (qIdx !== -1) {
+                tenant.subscriptionQueue.splice(qIdx, 1);
+                removedCount = 1;
+            }
+
+            const hIdx = tenant.subscriptionHistory.findIndex(h => {
+                const s = (h.status || '').toLowerCase();
+                if (s !== 'queued' && s !== 'waiting') return false;
+                const hStart = h.startDate ? new Date(h.startDate).getTime() : null;
+                const hEnd = h.endDate ? new Date(h.endDate).getTime() : null;
+                const hName = String(h.plan || '').toLowerCase();
+                const dateMatches = (!targetStart || hStart === targetStart) && (!targetEnd || hEnd === targetEnd);
+                const planMatches = !targetPlanLower || hName === targetPlanLower;
+                return dateMatches && planMatches;
+            });
+
+            if (hIdx !== -1) {
+                tenant.subscriptionHistory[hIdx].status = 'deactivated';
+                tenant.subscriptionHistory[hIdx].actionDate = now;
+                tenant.subscriptionHistory[hIdx].notes = (tenant.subscriptionHistory[hIdx].notes || '') + ' | Revoked by Super Admin';
+                if (removedCount === 0) removedCount = 1;
+            }
+        }
+
+        tenant.markModified('subscriptionQueue');
+        tenant.markModified('subscriptionHistory');
+        await tenant.save();
+        invalidateSubscriptionCache(tenant._id);
+
+        return res.json({
+            success: true,
+            removedCount,
+            message: revokeAll
+                ? 'All queued plans revoked successfully'
+                : 'Queued plan revoked successfully',
+            queuedSubscriptions: tenant.subscriptionQueue,
+            history: getNormalizedSubscriptionHistory(tenant),
+            tenant
+        });
+    } catch (err) {
+        console.error('Revoke queued subscription error:', err);
+        return res.status(500).json({ error: 'Failed to revoke queued plan: ' + err.message });
+    }
+});
+
 
 
 // Delete Tenant (Super Admin Only)
@@ -630,12 +714,14 @@ router.delete('/:id', [auth, checkRole(['super_admin'])], async (req, res) => {
 // Generate Super Admin Invite Link & Send Email
 router.post('/generate-invite', [auth, checkRole(['super_admin'])], async (req, res) => {
     try {
-        const { email, businessName, ownerName, phone, plan } = req.body;
+        const { email, businessName, ownerName, phone, plan, customAddons } = req.body;
         if (!email) {
             return res.status(400).json({ error: 'Email address is required to generate an invitation link.' });
         }
 
         const normalizedEmail = email.toLowerCase().trim();
+        const normalizedPlan = (plan || 'free_trial').toLowerCase().trim();
+        const normalizedAddons = normalizedPlan === 'custom' && Array.isArray(customAddons) ? customAddons : [];
 
         // Check if user already exists
         const existingUser = await User.findOne({ email: normalizedEmail });
@@ -660,7 +746,8 @@ router.post('/generate-invite', [auth, checkRole(['super_admin'])], async (req, 
                 inviteToken,
                 source: 'admin_invite',
                 invitedBy: req.user.id,
-                requestedPlan: plan || 'free_trial',
+                requestedPlan: normalizedPlan,
+                customAddons: normalizedAddons,
                 status: 'invited',
                 isSubmitted: false
             });
@@ -674,7 +761,10 @@ router.post('/generate-invite', [auth, checkRole(['super_admin'])], async (req, 
             if (businessName) inviteRecord.businessName = businessName;
             if (ownerName) inviteRecord.ownerName = ownerName;
             if (phone) inviteRecord.phone = phone;
-            if (plan) inviteRecord.requestedPlan = plan;
+            if (plan) {
+                inviteRecord.requestedPlan = normalizedPlan;
+                inviteRecord.customAddons = normalizedAddons;
+            }
             // If cafe has not submitted yet, status remains 'invited'
             if (!inviteRecord.isSubmitted) {
                 inviteRecord.status = 'invited';
@@ -835,7 +925,7 @@ router.delete('/onboarding-requests/:id', [auth, checkRole(['super_admin'])], as
 router.put('/onboarding-requests/:id/approve', [auth, checkRole(['super_admin'])], async (req, res) => {
     try {
         const requestId = req.params.id;
-        const { plan = 'free_trial', customPrice, customDurationDays } = req.body;
+        const { plan, customPrice, customDurationDays, customAddons, operatingMode } = req.body;
 
         const requestRecord = await OnboardingRequest.findById(requestId);
         if (!requestRecord) {
@@ -852,20 +942,48 @@ router.put('/onboarding-requests/:id/approve', [auth, checkRole(['super_admin'])
             return res.status(400).json({ error: 'A user account with this email already exists in the system.' });
         }
 
-        const plans = {
-            '1_month': { name: '1 Month Starter', price: 999, duration: 30 },
-            '6_months': { name: '6 Months Saver', price: 4999, duration: 180 },
-            '1_year': { name: '1 Year Ultimate Pro', price: 10999, duration: 365 },
-            'free_trial': { name: 'Free Trial', price: 0, duration: 14 }
-        };
+        const requestedOrBodyPlan = plan || requestRecord.requestedPlan || 'free_trial';
+        const resolvedAddons = Array.isArray(customAddons)
+            ? customAddons
+            : (Array.isArray(requestRecord.customAddons) ? requestRecord.customAddons : []);
 
-        const planConfig = plans[plan] || plans['free_trial'];
-        const price = customPrice !== undefined ? Number(customPrice) : planConfig.price;
-        const duration = customDurationDays !== undefined ? Number(customDurationDays) : planConfig.duration;
+        const {
+            targetPlan,
+            planDurationDays,
+            planDisplayName,
+            calculatedPrice,
+            normalizedAddons
+        } = resolvePlanDetails(requestedOrBodyPlan, resolvedAddons);
+
+        const price = (customPrice !== undefined && customPrice !== null && customPrice !== '')
+            ? Number(customPrice)
+            : calculatedPrice;
+        const duration = (customDurationDays !== undefined && customDurationDays !== null && customDurationDays !== '')
+            ? Number(customDurationDays)
+            : planDurationDays;
 
         const startDate = new Date();
-        const endDate = new Date();
-        endDate.setDate(endDate.getDate() + duration);
+        const endDate = new Date(startDate.getTime() + duration * 24 * 60 * 60 * 1000);
+
+        const subObj = {
+            plan: targetPlan,
+            price,
+            startDate,
+            endDate,
+            isActive: true,
+            orderLimit: 999999,
+            customAddons: normalizedAddons,
+            features: {
+                emailSupport: true,
+                prioritySupport: true,
+                customBranding: true,
+                orderTimer: true,
+                advancedAnalytics: true
+            }
+        };
+        subObj.modules = getEffectiveTenantModules(subObj);
+
+        const resolvedMode = operatingMode === 'counter_billing' ? 'counter_billing' : 'dine_in';
 
         // 1. Create Tenant
         const tenant = new Tenant({
@@ -874,26 +992,21 @@ router.put('/onboarding-requests/:id/approve', [auth, checkRole(['super_admin'])
             phone: requestRecord.phone || '',
             address: requestRecord.address || requestRecord.city || '',
             gstNumber: requestRecord.gstNumber || '',
-            subscription: {
-                plan: plan || 'free_trial',
-                price: price,
-                startDate: startDate,
-                endDate: endDate,
-                isActive: true,
-                orderLimit: 999999
-            },
+            operatingMode: resolvedMode,
+            subscription: subObj,
             subscriptionHistory: [
                 {
-                    plan: planConfig.name,
+                    plan: planDisplayName,
                     price: price,
                     startDate: startDate,
                     endDate: endDate,
                     status: 'active',
                     actionDate: new Date(),
-                    notes: `Super Admin Approved Onboarding (${planConfig.name})`
+                    notes: `Super Admin Approved Onboarding (${planDisplayName})`
                 }
             ],
             settings: {
+                operatingMode: resolvedMode,
                 logo: 'https://images.unsplash.com/photo-1554118811-1e0d58224f24?auto=format&fit=crop&q=80&w=400'
             }
         });
@@ -907,11 +1020,12 @@ router.put('/onboarding-requests/:id/approve', [auth, checkRole(['super_admin'])
             userPassword = await bcrypt.hash('Cafe@123456', salt);
         }
 
+        const cleanUserPhone = String(requestRecord.phone || '').trim() || undefined;
         const user = new User({
             tenantId: tenant._id,
             name: requestRecord.ownerName || requestRecord.businessName,
             email: requestRecord.email.toLowerCase(),
-            phone: requestRecord.phone || '',
+            phone: cleanUserPhone,
             password: userPassword,
             role: 'admin',
             status: 'active',

@@ -80,6 +80,10 @@ const onboardingRequestSchema = new mongoose.Schema({
     type: String,
     default: 'free_trial'
   },
+  customAddons: {
+    type: [String],
+    default: []
+  },
   rejectionReason: {
     type: String,
     trim: true

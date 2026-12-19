@@ -281,6 +281,12 @@ const CUSTOM_ADDONS = {
     name: 'AI Copilot & Insights',
     price: 199,
     modules: [MODULE_KEYS.AI_COPILOT]
+  },
+  inventory: {
+    id: 'inventory',
+    name: 'Inventory & Smart BOM',
+    price: 299,
+    modules: [MODULE_KEYS.INVENTORY]
   }
 };
 
@@ -291,13 +297,8 @@ const CUSTOM_ADDONS = {
 function getEffectiveTenantModules(subscription = {}) {
   const planKey = (subscription.plan || '').toLowerCase();
 
-  // If explicit modules array is set and not empty, union with base
-  if (Array.isArray(subscription.modules) && subscription.modules.length > 0) {
-    const set = new Set([...BASE_MODULES, ...subscription.modules]);
-    return Array.from(set);
-  }
-
-  // Map legacy plans to Pro (to avoid breaking existing paying customers)
+  // Map standard & legacy tiers directly to their canonical module list
+  // so newly added tier modules (e.g. Inventory in Pro) apply automatically.
   if (['1_month', '6_months', '1_year', 'pro', 'yearly', 'annual'].includes(planKey)) {
     return PLAN_TIERS.pro.modules;
   }
@@ -308,6 +309,12 @@ function getEffectiveTenantModules(subscription = {}) {
 
   if (planKey === 'starter') {
     return PLAN_TIERS.starter.modules;
+  }
+
+  // If explicit modules array is set for custom/other plans, union with base
+  if (Array.isArray(subscription.modules) && subscription.modules.length > 0) {
+    const set = new Set([...BASE_MODULES, ...subscription.modules]);
+    return Array.from(set);
   }
 
   if (planKey === 'custom') {

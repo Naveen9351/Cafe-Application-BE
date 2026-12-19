@@ -63,6 +63,11 @@ async function checkAndActivateQueuedSubscription(tenant) {
         return false;
     }
 
+    // Do NOT auto-promote a queued plan if the current plan was manually deactivated/revoked
+    if (sub.deactivatedAt) {
+        return false;
+    }
+
     // Check if there is a subscription waiting in queue
     if (tenant.subscriptionQueue && tenant.subscriptionQueue.length > 0) {
         const nextPlan = tenant.subscriptionQueue.shift();
@@ -323,6 +328,18 @@ async function applySubscription({
                 item.notes = (item.notes || '') + ' | Overwritten by SuperAdmin';
             }
         });
+    }
+
+    // Clear any stale queued/waiting plans on explicit overwrite so they don't auto-revert later
+    if (activationMode === 'overwrite' && tenant.subscriptionQueue && tenant.subscriptionQueue.length > 0) {
+        tenant.subscriptionQueue = [];
+        tenant.subscriptionHistory.forEach(item => {
+            if (item.status === 'queued' || item.status === 'waiting') {
+                item.status = 'deactivated';
+                item.notes = (item.notes || '') + ' | Revoked on plan overwrite';
+            }
+        });
+        tenant.markModified('subscriptionQueue');
     }
 
     const startDate = now;

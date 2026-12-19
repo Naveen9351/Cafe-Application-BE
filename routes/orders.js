@@ -2280,7 +2280,7 @@ router.post('/:id/append-items', auth, async (req, res) => {
           addons: clientItem.addons || [],
           specialNotes: clientItem.specialNotes || clientItem.notes || '',
           itemStatus,
-          isDirect: clientItem.isDirect !== undefined ? clientItem.isDirect : true,
+          isDirect: clientItem.isDirect !== undefined ? Boolean(clientItem.isDirect) : (itemStatus !== 'preparing'),
           isPaid: Boolean(clientItem.isPaid)
         });
       }
@@ -2290,6 +2290,22 @@ router.post('/:id/append-items', auth, async (req, res) => {
     order.total = Math.round((Number(order.total || 0) + addedTotal) * 100) / 100;
     if (hasKitchenItems && order.status !== 'preparing') {
       order.status = 'preparing';
+    }
+
+    const allItemsPaid = (order.items || []).length > 0 && order.items.every(it => it.isPaid);
+    const someItemsPaid = (order.items || []).some(it => it.isPaid);
+    const calculatedPaid = (order.items || []).reduce(
+      (sum, it) => it.isPaid ? sum + (Number(it.price) || 0) * (Number(it.quantity) || 1) : sum,
+      0
+    );
+    if (allItemsPaid) {
+      order.paymentStatus = 'paid';
+    } else if (someItemsPaid || calculatedPaid > 0) {
+      order.paymentStatus = 'partial';
+      order.paidAmount = Math.round(calculatedPaid * 100) / 100;
+    } else if (order.paymentStatus !== 'khata') {
+      order.paymentStatus = 'pending';
+      order.paidAmount = 0;
     }
 
     await order.save();
