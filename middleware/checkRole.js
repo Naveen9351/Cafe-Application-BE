@@ -1,19 +1,28 @@
 /**
- * Middleware to check if the user has one of the required roles or specific permission.
+ * Middleware to check if the user has one of the required roles or specific permission(s).
  * Usage: router.get('/protected', auth, checkRole(['admin', 'super_admin'], 'access_reports'), handler);
  */
 module.exports = (roles = [], requiredPermKey = null) => {
+    const normalizedRoles = Array.isArray(roles)
+        ? roles.map(r => String(r).toLowerCase().trim())
+        : [];
+    const permKeys = Array.isArray(requiredPermKey)
+        ? requiredPermKey
+        : (requiredPermKey ? [requiredPermKey] : []);
+
     return async (req, res, next) => {
         if (!req.user) {
             return res.status(401).json({ error: 'Unauthorized' });
         }
 
+        const userRole = String(req.user.role || '').toLowerCase().trim();
+
         // Allow super_admin and admin to access
-        if (req.user.role === 'super_admin' || req.user.role === 'admin') {
+        if (userRole === 'super_admin' || userRole === 'admin') {
             return next();
         }
 
-        if (roles.includes(req.user.role)) {
+        if (normalizedRoles.includes(userRole)) {
             return next();
         }
 
@@ -27,17 +36,12 @@ module.exports = (roles = [], requiredPermKey = null) => {
             } catch (e) {}
         }
 
-        if (requiredPermKey && perms && perms[requiredPermKey]) {
+        if (permKeys.length > 0 && perms && permKeys.some(k => Boolean(perms[k]))) {
             return next();
         }
 
-        // If user has any assigned staff permissions allowing this section
-        if (perms && (perms.access_dashboard || perms.access_reports || perms.access_menu || perms.access_tables || perms.access_orders || perms.access_pos)) {
-            if (!requiredPermKey) return next();
-        }
-
         return res.status(403).json({
-            error: `Access denied. Required role: ${roles.join(', ')}`
+            error: `Access denied. Required role: ${normalizedRoles.join(', ')}`
         });
     };
 };

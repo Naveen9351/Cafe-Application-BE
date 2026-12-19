@@ -227,11 +227,14 @@ router.put('/settings', auth, async (req, res) => {
 });
 
 // Update Tenant Identity & General Settings (Admin/Owner)
-router.put('/:id', auth, async (req, res) => {
+router.put('/:id', auth, checkRole(['super_admin', 'admin', 'manager'], 'access_settings'), async (req, res) => {
     try {
         const tenantId = req.params.id || req.user.tenantId;
         if (!tenantId || !mongoose.Types.ObjectId.isValid(tenantId)) {
             return res.status(400).json({ error: 'Invalid tenant ID format' });
+        }
+        if (req.user.role !== 'super_admin' && String(req.user.tenantId) !== String(tenantId)) {
+            return res.status(403).json({ error: 'Access denied for this tenant' });
         }
         const { name, restaurantName, address, storeAddress, phone, primaryPhone, email, publicEmail, gstNumber, operatingHours, logo, accentColor, enableGst, enableGratuity } = req.body;
 

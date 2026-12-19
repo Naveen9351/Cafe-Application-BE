@@ -1630,9 +1630,21 @@ router.put('/:id/cancel', auth, checkRole(['admin', 'manager', 'cashier']), asyn
 });
 
 // UPDATE Order Status (Admin/Staff with strict Tenant Scoping)
-router.put('/:id/status', auth, async (req, res) => {
+router.put(
+  '/:id/status',
+  auth,
+  checkRole(['super_admin', 'admin', 'manager', 'cashier', 'chef', 'kitchen', 'waiter', 'staff'], ['access_live_orders', 'access_orders', 'access_pos']),
+  async (req, res) => {
   try {
     const { status, paymentStatus, paymentMethod, estimatedTime, itemDispositions, reason } = req.body;
+
+    if (paymentStatus !== undefined || paymentMethod !== undefined) {
+      const billingRoles = ['super_admin', 'admin', 'manager', 'cashier'];
+      const userRole = String(req.user.role || '').toLowerCase();
+      if (!billingRoles.includes(userRole) && !req.user.permissions?.access_pos) {
+        return res.status(403).json({ error: 'Only Admin, Manager, Cashier, or POS-enabled staff can update payment status' });
+      }
+    }
 
     if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
       return res.status(400).json({ error: 'Invalid Order ID' });
@@ -1711,7 +1723,7 @@ router.put('/:id/status', auth, async (req, res) => {
 });
 
 // MARK SPECIFIC OR ALL ITEMS AS PAID FOR A TABLE
-router.put('/table/:tableNumber/pay-items', auth, async (req, res) => {
+router.put('/table/:tableNumber/pay-items', auth, checkRole(['super_admin', 'admin', 'manager', 'cashier'], 'access_pos'), async (req, res) => {
   try {
     const rawTable = String(req.params.tableNumber).trim();
     const numOnly = rawTable.replace(/[^0-9]/g, '') || rawTable;
@@ -1806,7 +1818,7 @@ router.put('/table/:tableNumber/pay-items', auth, async (req, res) => {
 });
 
 // SETTLE ALL ACTIVE ORDERS FOR A TABLE (Table Batch Settle & Free Table, with Merged Tables & Actual Amount support)
-router.put('/table/:tableNumber/settle', auth, async (req, res) => {
+router.put('/table/:tableNumber/settle', auth, checkRole(['super_admin', 'admin', 'manager', 'cashier'], 'access_pos'), async (req, res) => {
   try {
     const rawTable = String(req.params.tableNumber).trim();
     const numOnly = rawTable.replace(/[^0-9]/g, '') || rawTable;
