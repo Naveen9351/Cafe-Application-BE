@@ -195,7 +195,7 @@ router.get('/public/:id', async (req, res) => {
 
 // Update Tenant Settings (Category, Theme etc.) - For Admin/Staff
 // NOTE: Must be defined BEFORE /:id route to prevent route shadowing
-router.put('/settings', auth, async (req, res) => {
+router.put('/settings', auth, checkRole(['admin', 'super_admin', 'manager'], 'access_settings'), async (req, res) => {
     try {
         const tenantId = req.user?.tenantId || req.tenantId || req.body.tenantId || req.query.tenantId;
         if (!tenantId || !mongoose.Types.ObjectId.isValid(tenantId)) {

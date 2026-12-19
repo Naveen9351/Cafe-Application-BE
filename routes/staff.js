@@ -3,11 +3,12 @@ const router = express.Router();
 const bcrypt = require('bcryptjs');
 const User = require('../models/User');
 const auth = require('../middleware/auth');
+const checkRole = require('../middleware/checkRole');
 const checkModuleAccess = require('../middleware/checkModuleAccess');
 const { MODULE_KEYS } = require('../config/subscriptionPlans');
 
-// Guard all Staff management routes with module access check
-router.use([auth, checkModuleAccess(MODULE_KEYS.STAFF_MANAGEMENT)]);
+// Guard all Staff management routes with role & module access check
+router.use([auth, checkRole(['admin', 'super_admin', 'manager'], 'access_staff'), checkModuleAccess(MODULE_KEYS.STAFF_MANAGEMENT)]);
 
 /**
  * Helper to normalize role to valid User schema enum
@@ -80,6 +81,14 @@ router.post('/', auth, async (req, res) => {
         const rawRole = req.body.role || req.body.designation || 'cashier';
         const role = normalizeStaffRole(rawRole);
         const designation = String(rawRole).trim();
+
+        const actorRole = String(req.user?.role || '').toLowerCase();
+        if (!['admin', 'super_admin'].includes(actorRole) && (role === 'admin' || role === 'super_admin')) {
+            return res.status(403).json({
+                success: false,
+                error: 'Only Admin can assign Admin or Super Admin role'
+            });
+        }
         const permissions = req.body.permissions || {};
         const status = req.body.status || (req.body.isActive === false ? 'inactive' : 'active');
 
@@ -170,6 +179,11 @@ router.put('/:id', auth, async (req, res) => {
         const staff = await User.findOne({ _id: req.params.id, tenantId });
         if (!staff) return res.status(404).json({ success: false, error: 'Staff member not found' });
 
+        const actorRole = String(req.user?.role || '').toLowerCase();
+        if (!['admin', 'super_admin'].includes(actorRole) && (staff.role === 'admin' || staff.role === 'super_admin')) {
+            return res.status(403).json({ success: false, error: 'Only Admin can modify Admin accounts' });
+        }
+
         if (name) {
             staff.name = name;
             staff.fullName = name;
@@ -201,7 +215,11 @@ router.put('/:id', auth, async (req, res) => {
             staff.password = await bcrypt.hash(password, salt);
         }
         if (role) {
-            staff.role = normalizeStaffRole(role);
+            const normalizedNextRole = normalizeStaffRole(role);
+            if (!['admin', 'super_admin'].includes(actorRole) && (normalizedNextRole === 'admin' || normalizedNextRole === 'super_admin')) {
+                return res.status(403).json({ success: false, error: 'Only Admin can assign Admin or Super Admin role' });
+            }
+            staff.role = normalizedNextRole;
             staff.designation = String(role).trim();
         }
         if (status) staff.status = status;

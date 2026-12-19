@@ -208,7 +208,7 @@ router.post(
   '/',
   [
     auth,
-    checkRole(['admin', 'super_admin']),
+    checkRole(['admin', 'super_admin', 'manager']),
     upload.single('image'),
     body('name').trim().notEmpty().withMessage('Dish name is required'),
     body('price').isFloat({ min: 0 }).withMessage('Price must be a valid positive number'),
@@ -353,7 +353,7 @@ router.post(
 // POST Bulk Insert Menu Items (From AI Menu Card Extraction or Bulk CSV)
 router.post(
   '/bulk',
-  [auth, checkRole(['admin', 'super_admin'])],
+  [auth, checkRole(['admin', 'super_admin', 'manager'])],
   async (req, res) => {
     try {
       const rawItems = Array.isArray(req.body.items) ? req.body.items : (Array.isArray(req.body) ? req.body : []);
@@ -470,7 +470,7 @@ router.post(
 );
 
 // PUT Update Item
-router.put('/:id', [auth, checkRole(['admin', 'super_admin'])], upload.single('image'), async (req, res) => {
+router.put('/:id', [auth, checkRole(['admin', 'super_admin', 'manager'])], upload.single('image'), async (req, res) => {
   try {
     const { name, description, price, category, categoryId: rawCatId, isVeg, isAvailable } = req.body;
       const categoryId = rawCatId || (category ? String(category).toLowerCase().trim().replace(/\s+/g, '-') : 'general');
@@ -652,7 +652,7 @@ router.put('/:id', [auth, checkRole(['admin', 'super_admin'])], upload.single('i
 });
 
 // DELETE Item
-router.delete('/:id', [auth, checkRole(['admin', 'super_admin'])], async (req, res) => {
+router.delete('/:id', [auth, checkRole(['admin', 'super_admin', 'manager'])], async (req, res) => {
   try {
     let filter = { _id: req.params.id };
     if (req.tenantId && req.user.role !== 'super_admin') {

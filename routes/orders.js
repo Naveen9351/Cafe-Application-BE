@@ -1169,8 +1169,8 @@ router.post('/:id/rate', async (req, res) => {
 // GET Analytics with Date Range Filter (Admin & Authorized Staff)
 router.get('/analytics', auth, async (req, res) => {
   try {
-    // If not admin/super_admin, verify user has reports or dashboard permission
-    if (req.user.role !== 'admin' && req.user.role !== 'super_admin') {
+    // If not admin/super_admin/manager, verify user has reports or dashboard permission
+    if (req.user.role !== 'admin' && req.user.role !== 'super_admin' && req.user.role !== 'manager') {
       const User = require('../models/User');
       const u = await User.findById(req.user.id).select('permissions role').lean();
       if (!u?.permissions?.access_reports && !u?.permissions?.access_dashboard) {

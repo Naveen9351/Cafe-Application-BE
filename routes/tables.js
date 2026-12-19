@@ -113,7 +113,7 @@ router.post('/temp', [auth, checkModuleAccess([MODULE_KEYS.TEMPORARY_TABLES, MOD
 });
 
 // POST /api/tables - Create a new table for the tenant
-router.post('/', [auth, checkRole(['admin', 'super_admin']), checkModuleAccess([MODULE_KEYS.TABLE_QR, MODULE_KEYS.FLOOR_LAYOUT])], async (req, res) => {
+router.post('/', [auth, checkRole(['admin', 'super_admin', 'manager']), checkModuleAccess([MODULE_KEYS.TABLE_QR, MODULE_KEYS.FLOOR_LAYOUT])], async (req, res) => {
   try {
     const tenantId = req.user.tenantId || req.tenantId;
     const { tableNumber, seatingCapacity, status, section } = req.body;
@@ -154,7 +154,7 @@ router.post('/', [auth, checkRole(['admin', 'super_admin']), checkModuleAccess([
 });
 
 // PUT /api/tables/:id - Update table
-router.put('/:id', [auth, checkRole(['admin', 'super_admin']), checkModuleAccess([MODULE_KEYS.TABLE_QR, MODULE_KEYS.FLOOR_LAYOUT])], async (req, res) => {
+router.put('/:id', [auth, checkRole(['admin', 'super_admin', 'manager']), checkModuleAccess([MODULE_KEYS.TABLE_QR, MODULE_KEYS.FLOOR_LAYOUT])], async (req, res) => {
   try {
     const tenantId = req.user.tenantId || req.tenantId;
     const { tableNumber, seatingCapacity, status, section } = req.body;
@@ -224,8 +224,8 @@ router.delete('/:id', auth, async (req, res) => {
       return res.status(404).json({ error: 'Table not found or unauthorized' });
     }
 
-    // Permanent tables still require admin/super_admin role; temporary tables can be dismissed by any authorized staff
-    if (!tableToDel.isTemporary && !['admin', 'super_admin'].includes(req.user.role)) {
+    // Permanent tables require admin/super_admin/manager role; temporary tables can be dismissed by any authorized staff
+    if (!tableToDel.isTemporary && !['admin', 'super_admin', 'manager'].includes(req.user.role)) {
       return res.status(403).json({ error: 'Admin permission required to delete permanent tables' });
     }
 
